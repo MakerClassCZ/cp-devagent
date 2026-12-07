@@ -32,6 +32,8 @@ Endpoints (all take ?board=<id>; with one board configured it is optional)
     GET    /                            the web panel
     GET    /health /version /discover   status · agent version · serial ports + drives on this host
     GET    /boards                      configured boards        POST /boards   add or update (JSON)
+    GET    /note                        what someone says they are doing on the board, and since when
+    POST   /note (body = text)          leave one              DELETE /note   take it away
     DELETE /boards?id=                  forget a board
     GET    /list /file /free            files (drive or REPL backend)
     PUT    /file?name= [&force=1]       write (parents auto-created; guard on auto-run files)
@@ -79,7 +81,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-AGENT_VERSION = 10
+AGENT_VERSION = 11
 LOG_KEEP = 512 * 1024              # chars of console history kept for /serial/tail
 BUF_KEEP = 256 * 1024              # chars of unread console output kept for /serial/read
 RELINK_EVERY = 2.0                 # s between looks for a board's port/drive under a new name
@@ -572,7 +574,7 @@ class Board:
                     port_present=self.port_present, reader_alive=self.reader_alive(),
                     openocd=self.ocd_running(), ocd_ports=self.ocd_ports(),
                     fs_mode=self.fs_mode(), in_bootloader=uf2_volume() is not None,
-                    ffmpeg=have_ffmpeg())
+                    ffmpeg=have_ffmpeg(), **note_of(self.id))
 
     # ---- drive ----
     def drive(self):
@@ -1742,9 +1744,37 @@ def retire(board):
     board.ocd_stop()
 
 
+NOTE_MAX = 200                     # chars of a board's note
+NOTES = {}                         # board id -> (text, time.time() when left); guarded by BOARDS_LOCK
+
+
+def note_of(bid):
+    """A board's note: free text someone left to say what they are doing on it ("heap bench,
+    fw 565195458b"), with its age. It is a courtesy between the people and agents who share the
+    board, not a lock - nothing is refused because of it. It lives in memory only: a note that
+    outlived an agent restart would say nothing true."""
+    with BOARDS_LOCK:
+        text, at = NOTES.get(bid, (None, None))
+    return {"note": text, "note_at": at, "note_age_s": None if at is None else int(time.time() - at)}
+
+
+def set_note(bid, text):
+    """Leave (or, with an empty text, remove) a board's note. Returns the one it replaced, so the
+    caller sees whose work it has just walked into."""
+    text = " ".join((text or "").split())[:NOTE_MAX]
+    before = note_of(bid)
+    with BOARDS_LOCK:
+        if text:
+            NOTES[bid] = (text, time.time())
+        else:
+            NOTES.pop(bid, None)
+    return dict(note_of(bid), replaced=before["note"], replaced_age_s=before["note_age_s"])
+
+
 def drop_board(bid):
     with BOARDS_LOCK:
         b = BOARDS.pop(bid, None)
+        NOTES.pop(bid, None)
     if b:
         retire(b)
     save_config()
@@ -2084,7 +2114,7 @@ def discover():
 
 
 # ---------------------------------------------------------------- server ----
-BODY_REQUIRED = ("/boards", "/serial/write", "/repl", "/uf2", "/ocd/cmd", "/ocd/flash", "/run")
+BODY_REQUIRED = ("/boards", "/serial/write", "/repl", "/uf2", "/ocd/cmd", "/ocd/flash", "/run", "/note")
 ALLOWED_HOSTS = set()                         # lower-case names this agent answers to (host_allowed)
 ALLOWED_ORIGINS = set()                       # lower-case foreign origins allowed to call the API
 
@@ -2364,6 +2394,8 @@ class Handler(BaseHTTPRequestHandler):
         b = self._board(q)
         if b is None:
             return
+        if u.path == "/note":
+            return self._json(200, note_of(b.id))
         if u.path == "/serial/read":
             return self._text(200, b.drain(qint(q, "ms", 1500, 0, MS_MAX),   # ms=0: non-blocking
                                            stop=self._client_gone))
@@ -2450,6 +2482,8 @@ class Handler(BaseHTTPRequestHandler):
         b = self._board(q)
         if b is None:
             return
+        if u.path == "/note":
+            return self._json(200, set_note(b.id, ""))
         if u.path == "/file":
             name = qstr(q, "name")
             b.delete(name)
@@ -2475,6 +2509,8 @@ class Handler(BaseHTTPRequestHandler):
         b = self._board(q)
         if b is None:
             return
+        if u.path == "/note":
+            return self._json(200, set_note(b.id, body.decode("utf-8", "replace")))
         if u.path == "/serial/write":
             return self._json(200, {"sent": b.send(body)})
         if u.path == "/reset":

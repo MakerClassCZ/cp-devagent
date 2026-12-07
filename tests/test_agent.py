@@ -336,6 +336,26 @@ class Registry(unittest.TestCase):
         self.assertGreaterEqual(again["next"], tail["next"], "a rebuilt board restarts its "
                                 "console log at 0 - the cursor must not go backwards")
 
+    def test_note_is_left_read_replaced_and_removed(self):
+        """A board's note says who is working on it. It is free text with an age: leaving one
+        returns the note it replaced, it shows in /boards, and it refuses nothing."""
+        self.assertEqual(req("GET", "/note?board=fake")[1]["note"], None)
+        status, j = req("POST", "/note?board=fake", "  heap bench,\n fw 565195458b ".encode())
+        self.assertEqual((status, j["note"], j["replaced"]), (200, "heap bench, fw 565195458b", None))
+        status, j = req("GET", "/note?board=fake")
+        self.assertEqual(j["note"], "heap bench, fw 565195458b")
+        self.assertLess(j["note_age_s"], 5)
+        fake = next(b for b in req("GET", "/boards")[1] if b["id"] == "fake")
+        self.assertEqual(fake["note"], "heap bench, fw 565195458b")
+        status, j = req("POST", "/note?board=fake", b"x" * 500)
+        self.assertEqual((len(j["note"]), j["replaced"]), (200, "heap bench, fw 565195458b"))
+        self.assertEqual(req("POST", "/boards", json.dumps({"id": "fake"}).encode())[1]["note"], "x" * 200,
+                         "an edit that changes nothing keeps the note")
+        self.assertEqual(req("GET", "/free?board=fake")[0], 200, "a note refuses nothing")
+        status, j = req("DELETE", "/note?board=fake")
+        self.assertEqual((status, j["note"], j["replaced"]), (200, None, "x" * 200))
+        self.assertEqual(req("GET", "/note?board=nosuch")[0], 404)
+
     def test_index_as_digit_string(self):
         status, j = req("POST", "/boards", b'{"id":"fake","index":"3"}')
         self.assertEqual((status, j["index"]), (200, 3))

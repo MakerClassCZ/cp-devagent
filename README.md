@@ -96,6 +96,7 @@ all on the same dispatcher.
     devagent_client.py --host H [--port 8100] [--board ID] [--token T] COMMAND ...
 
     health · version · ports · boards · board [KEY=VALUE ...] · forget [ID] · info [refresh] · reset [soft|hard]
+    note · note "what I am doing" · note clear        (a courtesy note on the board, shown with its age)
     list [--dir D] [--recursive] · get FILE · put FILE [REMOTE] [--force] · puttree DIR [REMOTE]
     rm FILE · mkdir DIR · rmdir DIR [--recursive] · free
     run FILE [--as code.py] [--ms 8000]      upload + soft reboot + capture until the program ends
@@ -138,6 +139,7 @@ Replies are JSON unless noted; `ms` values are milliseconds, capped at 60000.
 | `GET /health` `/version` | agent version, uptime, pyserial/cpfs present, every board's status |
 | `GET /discover` | what the host can see: serial ports (with USB serial number), drives (with the `boot_out.txt` board name / UID), OpenOCD configs, capture devices |
 | `GET /boards` · `POST /boards` · `DELETE /boards?id=` | list · add-or-edit (JSON body: `id` + only the fields to change; `null` clears one) · forget |
+| `GET /note` · `POST /note` · `DELETE /note` | a board's note: free text saying who is working on it, with its age (`note`, `note_age_s`). POST takes the text as the body and returns the note it replaced. A courtesy, not a lock; kept in memory only |
 | `GET /list?dir=&recursive=` | `[{name, dir, size}]` |
 | `GET /file?name=` · `PUT /file?name=[&force=1]` · `DELETE /file?name=` | read (bytes) · write, verified — the reply carries `matches_sent` and the `sha256` of what is on disk · delete |
 | `POST /mkdir?name=` · `DELETE /dir?name=[&recursive=1]` · `GET /free` | directories, free space |

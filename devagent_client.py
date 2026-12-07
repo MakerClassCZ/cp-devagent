@@ -148,6 +148,17 @@ class Dev:
         it by UID on its own."""
         return self._req("POST", "/boards", json.dumps(dict(fields, id=self._board_id(id))).encode())
 
+    def note(self, text=None):
+        """What someone says they are doing on this board: `note()` reads it (`note`, `note_age_s`),
+        `note("heap bench, fw 565195458b")` leaves one and `note("")` takes it away. A courtesy
+        between the people and agents who share a board, not a lock: nothing is refused. Leaving
+        one returns the note it replaced (`replaced`, `replaced_age_s`)."""
+        if text is None:
+            return self._req("GET", "/note")
+        if not text.strip():
+            return self._req("DELETE", "/note")
+        return self._req("POST", "/note", text.encode("utf-8"))
+
     def forget_board(self, id=None):
         return self._req("DELETE", "/boards", id=self._board_id(id))
 
@@ -403,7 +414,7 @@ class Shell(cmd.Cmd):
              "bootloader": ["enter"], "info": ["refresh"]}
     COMMANDS = sorted(["health", "version", "ports", "free", "list", "get", "put", "puttree", "rm",
                        "mkdir", "rmdir", "read", "tail", "reboot", "run", "repl", "ocd", "bootloader",
-                       "uf2", "boards", "board", "forget", "info", "snippets", "snippet", "reset",
+                       "uf2", "boards", "board", "forget", "info", "note", "snippets", "snippet", "reset",
                        "snapshot", "flash", "console", "use", "help", "quit"])
 
     def __init__(self, host, port, token=None, board=None):
@@ -639,6 +650,8 @@ def _run(ap, a, d):
             print("%-10s drive=%-14s serial=%-8s ocd=%-7s video=%-12s uid=%s"
                   % (b["id"], b.get("drive") or "-", b.get("port") or "-",
                      b.get("ocd") or "-", b.get("video") or "-", b.get("uid") or "-"))
+            if b.get("note"):
+                print("%-10s note (%d min ago): %s" % ("", (b.get("note_age_s") or 0) // 60, b["note"]))
     elif c == "board":                                   # board port=COM7 path=M:\  (edit / add)
         fields = dict(kv.split("=", 1) for kv in rest)
         for k, v in fields.items():
@@ -650,6 +663,8 @@ def _run(ap, a, d):
             show(next(b for b in d.boards() if b["id"] == want))
     elif c == "forget":
         show(d.forget_board(rest[0] if rest else None))
+    elif c == "note":                                    # note | note "heap bench" | note clear
+        show(d.note(None if not rest else "" if rest == ["clear"] else " ".join(rest)))
     elif c == "info":
         show(d.info(bool(rest and rest[0] == "refresh")))
     elif c == "snippets":

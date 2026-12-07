@@ -3,6 +3,15 @@
 Versions are the `AGENT_VERSION` the agent reports in `/version` and `/health` (the panel
 checks it matches its own). Older versions were internal.
 
+## 11 — a note on a board
+
+* **`/note`.** Several people and agents share the same boards and flash them minutes apart. A
+  board now carries a note: free text ("heap bench, fw 565195458b") with its age. `POST /note`
+  leaves one and returns the note it replaced, `GET /note` reads it, `DELETE /note` takes it
+  away; `/boards` and the panel's tabs show it. It is a courtesy, not a lock: nothing is refused
+  because of a note, and it is kept in memory only, so it does not outlive the agent.
+  Client: `Dev.note()`, `note "text"`, `note clear`.
+
 ## 10 — ESP boards over their own USB JTAG
 
 * **`ocd` configs for the ESP chips.** `esp32c3`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`
