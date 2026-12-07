@@ -9,7 +9,7 @@
     ... boards      board [port=COM7 path=M:\\ ...]      forget [ID]     (show / edit / add / drop)
     ... info [refresh]      snippets      snippet i2c      reset [soft|hard]
     ... snapshot [OUT.jpg] [--width 640]                 (HDMI capture, if the board has one)
-    ... ocd start|stop|status      ocd cmd "halt"      flash FIRMWARE.elf   (SWD)
+    ... ocd start|stop|status      ocd cmd "halt"      flash FIRMWARE.elf   (over the probe)
     ... bootloader [enter]          uf2 FIRMWARE.uf2                        (BOOTSEL)
     ... shell                       (interactive: the same commands, host/board kept, tab completion)
     ... console                     (live terminal on the board's REPL; Ctrl-] leaves)

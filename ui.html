@@ -137,7 +137,7 @@ a{color:#7fb4ff;text-decoration:none}
     </div>
     <div class="row">
       <label class="note">ELF <input type="file" id="elf" style="width:150px"></label>
-      <button onclick="upload('/ocd/flash?verify=1&reset=1','elf')">Flash (SWD)</button>
+      <button onclick="upload('/ocd/flash?verify=1&reset=1','elf')">Flash (probe)</button>
     </div>
   </section>
 
@@ -199,7 +199,10 @@ a{color:#7fb4ff;text-decoration:none}
         <option value="msc">drive only</option><option value="repl">serial REPL (no USB drive)</option></select>
       <label class="note">openocd</label>
       <select id="f-ocd"><option value="">disabled</option></select>
+      <input id="f-ocd-serial" list="jtaglist" placeholder="probe serial" style="width:170px">
+      <datalist id="jtaglist"></datalist>
     </div>
+    <div class="row"><span class="note" id="ocdnote" style="margin-left:98px"></span></div>
     <div class="row">
       <button onclick="saveBoard()">Save</button>
       <button onclick="showApp()">Cancel</button>
@@ -210,7 +213,7 @@ a{color:#7fb4ff;text-decoration:none}
 
 <script>
 const $ = id => document.getElementById(id);
-const UI_VERSION = 9;                              // must match AGENT_VERSION in devagent.py
+const UI_VERSION = 10;                              // must match AGENT_VERSION in devagent.py
 let BOARDS = [], CUR = null, AUTHED = false, DISCO = {serial:[],drives:[],openocd_cfgs:[]}, TOKENV = localStorage.getItem("devagent_token") || "";
 $("token").value = TOKENV;
 async function saveToken(){                       // a fresh browser starts with no token: everything
@@ -579,6 +582,7 @@ async function editBoard(isNew){
   if(DISCO.error){ alert(DISCO.error); return; }
   FORM_NEW = !!isNew;
   DISCO.drives = DISCO.drives || []; DISCO.serial = DISCO.serial || []; DISCO.openocd_cfgs = DISCO.openocd_cfgs || [];
+  DISCO.openocd = DISCO.openocd || {}; DISCO.esp_jtag = DISCO.esp_jtag || [];
   const b = isNew ? {} : (BOARDS.find(x => x.id === CUR) || {});
   const fill = (sel, items, cur, blank) => {
     sel.innerHTML = blank ? '<option value="">— none —</option>' : "";
@@ -605,6 +609,10 @@ async function editBoard(isNew){
                                   : (s.description || "")) + usedBy("port", s.device)})),
        b.port, true);
   fill($("f-ocd"), (DISCO.openocd_cfgs||[]).map(c => ({value:c, text:c})), b.ocd, true);
+  $("f-ocd-serial").value = b.ocd_serial || "";
+  $("jtaglist").innerHTML = (DISCO.esp_jtag||[]).filter(x => /^[\w.:-]{1,64}$/.test(x))
+                              .map(x => "<option value=\"" + x + "\">").join("");
+  $("ocdnote").textContent = ocdNote();
   fill($("f-video"), (DISCO.video||[]).map(v => ({value:v, text:v}))
                        .concat([{value:"test", text:"test pattern (no card - checks the plumbing)"}]),
        b.video, true);
@@ -622,12 +630,23 @@ async function editBoard(isNew){
   $("addnote").textContent = "";
   $("app").style.display = "none"; $("addform").style.display = "grid";
 }
+function ocdNote(){
+  // which openocd would run this config, and whether the host has it: the RP2 configs need
+  // the Raspberry Pi build, the esp* ones Espressif's, and a host can be missing either
+  const cfg = $("f-ocd").value;
+  if(!cfg) return "";
+  const build = (DISCO.openocd || {})[cfg.startsWith("esp") ? "esp" : "arm"];
+  if(!build) return "";
+  return (build.found ? "openocd: " : "openocd NOT found: ") + build.bin;
+}
+$("f-ocd").onchange = () => { $("ocdnote").textContent = ocdNote(); };
 async function saveBoard(){
   const spec = {id: $("f-id").value.trim(), label: $("f-label").value.trim(),
                 path: $("f-path-manual").value.trim() || $("f-path").value || null,
                 port: $("f-port-manual").value.trim() || $("f-port").value || null,
                 baud: parseInt($("f-baud").value) || 115200,
-                ocd: $("f-ocd").value || null, fs: $("f-fs").value,
+                ocd: $("f-ocd").value || null,
+                ocd_serial: $("f-ocd-serial").value.trim() || null, fs: $("f-fs").value,
                 video: $("f-video-manual").value.trim() || $("f-video").value || null,
                 video_size: $("f-video-size").value.trim() || null};
   const note = t => { $("addnote").textContent = t; };

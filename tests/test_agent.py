@@ -372,6 +372,67 @@ class Registry(unittest.TestCase):
                 devagent.parse_add(bad)
 
 
+class Probe(unittest.TestCase):
+    """The OpenOCD half with nothing plugged in: which build a config asks for, where the ESP
+    one is found, and how a board says WHICH probe is its own."""
+
+    def test_a_config_names_the_openocd_that_knows_it(self):
+        import devagent
+        self.assertEqual(devagent.OCD_CFGS["rp2040"].build, "arm")
+        self.assertEqual(devagent.OCD_CFGS["esp32s3"].build, "esp")
+        self.assertIn("esp_usb_jtag", devagent.OCD_CFGS["esp32c6"].interface)
+
+    def test_the_esp_openocd_is_found_where_the_idf_puts_it(self):
+        import devagent
+        name = "openocd.exe" if os.name == "nt" else "openocd"
+        with tempfile.TemporaryDirectory() as root:
+            binary = os.path.join(root, "tools", "openocd-esp32", "v0.12.0-esp32-20260304",
+                                  "openocd-esp32", "bin", name)
+            os.makedirs(os.path.dirname(binary))
+            open(binary, "w").close()
+            cached, tools, scripts = (devagent._OPENOCD_ESP, os.environ.get("IDF_TOOLS_PATH"),
+                                      os.environ.pop("OPENOCD_SCRIPTS", None))
+            devagent._OPENOCD_ESP = ()
+            os.environ["IDF_TOOLS_PATH"] = root
+            try:
+                self.assertEqual(devagent.find_openocd_esp(), binary)
+            finally:
+                devagent._OPENOCD_ESP = cached
+                os.environ.pop("IDF_TOOLS_PATH", None)
+                if tools is not None:
+                    os.environ["IDF_TOOLS_PATH"] = tools
+                if scripts is not None:
+                    os.environ["OPENOCD_SCRIPTS"] = scripts
+
+    def test_missing_openocd_says_how_to_get_it(self):
+        import devagent
+        self.assertIn("idf_tools", devagent.ocd_missing(os.path.join(WORK, "nope"), "esp"))
+        self.assertIsNone(devagent.ocd_missing(sys.executable, "arm"))
+
+    def test_a_board_can_say_which_probe_is_its_own(self):
+        import devagent
+        board = devagent.Board(id="x", ocd="esp32s3", ocd_serial="30:30:F9:01:02:03")
+        self.assertEqual(board.ocd_select(), ["-c", "adapter serial 30:30:F9:01:02:03"])
+        self.assertEqual(devagent.Board(id="x", ocd="esp32s3").ocd_select(), [])
+        with self.assertRaises(ValueError):
+            devagent.Board(id="x", ocd_serial="two words")
+
+    def test_the_registry_takes_an_esp_config(self):
+        body = b'{"id":"espx","path":"/nonexistent/espx","ocd":"esp32c6","ocd_serial":"30:30:F9:01"}'
+        status, j = req("POST", "/boards", body)
+        self.assertEqual((status, j["ocd"], j["ocd_serial"]), (200, "esp32c6", "30:30:F9:01"))
+        self.assertEqual(req("DELETE", "/boards?id=espx")[0], 200)
+
+    def test_discover_says_which_openocd_each_kind_would_run(self):
+        status, d = req("GET", "/discover", timeout=60)
+        self.assertEqual(status, 200)
+        self.assertIn("esp32s3", d["openocd_cfgs"])
+        for build in ("arm", "esp"):
+            self.assertIn("bin", d["openocd"][build])
+            self.assertIn("found", d["openocd"][build])
+        self.assertIsInstance(d["esp_jtag"], list)
+
+
 @unittest.skipIf(shutil.which("ffmpeg") is None, "ffmpeg not installed")
 class Capture(unittest.TestCase):
     def ffmpeg_children(self):

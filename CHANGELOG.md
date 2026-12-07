@@ -3,6 +3,30 @@
 Versions are the `AGENT_VERSION` the agent reports in `/version` and `/health` (the panel
 checks it matches its own). Older versions were internal.
 
+## 10 — ESP boards over their own USB JTAG
+
+* **`ocd` configs for the ESP chips.** `esp32c3`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32p4`
+  and `esp32s3` drive the JTAG that sits inside the chip, on the same USB cable as the console:
+  a C3, C6, C61, H2 or P4 is debugged with no probe and no wiring. `esp32-ftdi`, `esp32s2-ftdi`
+  and `esp32s3-ftdi` are the wired-adapter (ESP-Prog / FT2232) configs for the chips that have
+  no such peripheral. An ESP32-S3 only offers its JTAG to a CircuitPython built with
+  `CIRCUITPY_ESP_USB_SERIAL_JTAG = 1` — a build with a CIRCUITPY drive holds the chip's single
+  USB PHY. See "Debug probes" in the README.
+* **Two OpenOCD builds.** A config says which one it needs; the ESP ones use `--openocd-esp`,
+  and without the flag the agent takes the build the ESP-IDF installed under `~/.espressif`
+  (`OPENOCD_SCRIPTS` and `IDF_TOOLS_PATH` are honoured). `/discover` reports both binaries and
+  whether they are there, so a missing one is visible before a start fails.
+* **`ocd_serial` on a board.** Every ESP built-in JTAG is `303a:1001` and OpenOCD would take
+  whichever it saw first; a board can now name its own probe (`adapter serial`), which works for
+  CMSIS-DAP probes too. `/discover` lists the ESP JTAG serials it can see.
+* **Flashing knows the ESP flash.** The ESP configs go through `program_esp`, and
+  `POST /ocd/flash?offset=` says where a raw image belongs (0 for CircuitPython's
+  `firmware.bin`, `0x10000` for `circuitpython-firmware.bin`).
+* `udev/99-circuitpython.rules` covers Espressif (`303a`), including the built-in JTAG and the
+  ESP-USB-Bridge. A hard reset over a probe now reports `"via": "probe"`, not `"via": "swd"`.
+* **`bootloader enter` on an ESP32-S2/S3 asks for `RunMode.UF2`.** `RunMode.BOOTLOADER` is the
+  ROM's DFU mode there: the board left USB with no drive and needed a double-tap of reset.
+
 ## 9 — first public release
 
 The hardening pass before publishing. Behaviour that changed:

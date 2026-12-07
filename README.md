@@ -52,8 +52,9 @@ that answers like the REPL and a directory that looks like CIRCUITPY.
 * Python 3.7+ and `pyserial` (the console half; without it the file half still works).
 * Linux: your user in the `dialout` group and ModemManager told to leave the board alone —
   `udev/99-circuitpython.rules` does both, install steps are in the file.
-* Optional: `ffmpeg` for the screen (`--ffmpeg PATH` if it is not on `PATH`), `openocd` for
-  SWD (`--openocd PATH`), and `cpfs.py` from
+* Optional: `ffmpeg` for the screen (`--ffmpeg PATH` if it is not on `PATH`), `openocd` for a
+  debug probe (`--openocd PATH` for the RP2 configs, `--openocd-esp PATH` for the ESP ones —
+  see [Debug probes](#debug-probes)), and `cpfs.py` from
   [MakerClassCZ/circuitpython-filesystem](https://github.com/MakerClassCZ/circuitpython-filesystem)
   next to `devagent.py` for boards that have no USB drive at all.
 
@@ -147,11 +148,11 @@ Replies are JSON unless noted; `ms` values are milliseconds, capped at 60000.
 | `POST /run?name=&ms=` | to the REPL prompt, upload, Ctrl-D, capture until the program ends or prints `~~END~~` (`ms` at most); `{output, stopped, matches_sent, ...}` — `stopped` is `~~END~~`, `Code done running.` or `timeout` |
 | `GET /info[?refresh=1]` | board identity, probed once over the REPL and cached |
 | `GET /snippets` · `POST /snippet?id=&ms=` | canned REPL scripts and their output |
-| `POST /reset?mode=soft\|hard` | soft reboot, or a real reset (SWD when a probe is up) |
+| `POST /reset?mode=soft\|hard` | soft reboot, or a real reset (over the probe when one is up) |
 | `GET /snapshot?w=` · `GET /video?w=&fps=` | one JPEG · live MJPEG, from the board's capture device (`device=test` is a colour-bar generator) |
 | `GET /bootloader/status` · `POST /bootloader/enter?method=repl\|touch\|auto` | is a UF2 volume mounted · enter it (REPL, or the 1200-baud touch) |
 | `POST /uf2?enter=&wait=` | body is a `.uf2`; copied to the bootloader volume |
-| `GET /ocd/status` · `POST /ocd/start?cfg=` `/ocd/stop` `/ocd/cmd` · `POST /ocd/flash?verify=&reset=` | OpenOCD per board on its own ports; body of `/flash` is the image |
+| `GET /ocd/status` · `POST /ocd/start?cfg=` `/ocd/stop` `/ocd/cmd` · `POST /ocd/flash?verify=&reset=&offset=` | OpenOCD per board on its own ports; body of `/flash` is the image |
 | `POST /shutdown` | clean exit (also what `--replace` asks a previous instance for) |
 
 **Status codes mean what they say.** `400` a bad parameter (the message names it), `401` no or
@@ -165,8 +166,9 @@ words. A board operation that reports an error never comes back as `200`.
 
 `devagent.json` holds the list; the panel, `POST /boards`, `board key=value` in the client and
 `--add 'ID key=value ...'` all edit the same entries. Fields: `label`, `path` (the drive),
-`port`, `baud`, `fs` (`auto` / `msc` / `repl`), `ocd` (an OpenOCD target config such as `rp2040`
-or `rp2350`, giving that board its own OpenOCD instance on its own ports), `video` (a capture
+`port`, `baud`, `fs` (`auto` / `msc` / `repl`), `ocd` (an OpenOCD config such as `rp2040` or
+`esp32c6`, giving that board its own OpenOCD instance on its own ports) and `ocd_serial` (which
+probe, when several answer to that config), `video` (a capture
 device) and `video_size` (its native mode, `640x480` — ask for the mode the board outputs, or
 the grabber stretches 4:3 into 16:9), `index` (tab order).
 
@@ -181,7 +183,7 @@ instead of landing on the wrong board. The header pill says why a port is silent
 **Boards without a drive** — `fs=repl` (or `auto`, which prefers a mounted drive) serves the
 same file API over the REPL with `cpfs.py`; only `/free` stays drive-only.
 
-**Two ways to flash.** With a probe, `flash firmware.elf` programs over SWD — no bootloader, no
+**Two ways to flash.** With a probe, `flash firmware.elf` programs over the probe — no bootloader, no
 volume juggling, and it works on a board wedged in a hard fault. Without one, `bootloader enter`
 drives the REPL into BOOTSEL (nothing is persisted) and `uf2 firmware.uf2` copies the image and
 waits for the board to come back. Asking for the bootloader **from `code.py`** is the trap: the
@@ -189,6 +191,38 @@ flash lands, `code.py` runs, it requests BOOTSEL again, and only a flash-erase U
 So an auto-run file (`code.py`, `main.py`, `boot.py`, `.txt` variants) that mentions
 `RunMode.BOOTLOADER`, `on_next_reset` or `reset_to_bootloader` is refused with an explanation;
 `?force=1` (`--force`) overrides it when you mean it.
+
+### Debug probes
+
+`ocd` names both what to talk to and which OpenOCD build runs it: `rp2040` / `rp2350` over a
+CMSIS-DAP probe (the Raspberry Pi build, `--openocd`), `esp32c3` / `esp32c6` / `esp32c61` /
+`esp32h2` / `esp32p4` / `esp32s3` over the chip's own USB JTAG, and `esp32-ftdi` /
+`esp32s2-ftdi` / `esp32s3-ftdi` over a wired adapter (those from Espressif's build,
+`--openocd-esp`; without the flag the agent takes the one the ESP-IDF installed under
+`~/.espressif`). `/discover` says which of the two it found, and the panel shows it under the
+config you pick.
+
+**On these ESP chips the probe is inside the chip.** One USB peripheral carries the console and
+the JTAG on the same cable, so a C3, C6, C61, H2 or P4 needs no probe and no wiring: point `ocd`
+at the chip and `ocd start` works while CircuitPython is running.
+
+**The S3 is the exception; the S2 and the classic ESP32 have nothing.** On the ESP32-S3 that
+peripheral and the native-USB one share the chip's single USB PHY, and a CircuitPython that
+shows a CIRCUITPY drive holds it — the JTAG device is not on the bus at all. An S3 built with
+`CIRCUITPY_ESP_USB_SERIAL_JTAG = 1` (console on the JTAG device, files over the web workflow)
+debugs; a stock build does not. The ESP32-S2 and the ESP32 have no such peripheral at all and
+want a wired adapter — an ESP-Prog, or any FT2232 board — on their JTAG pins. An S3 that keeps
+its drive can be wired up too, but only after burning its `DIS_USB_JTAG` eFuse, which moves JTAG
+onto GPIO39–42 for good.
+
+**Two boards of the same kind need `ocd_serial`.** Every ESP built-in JTAG is `303a:1001`, so
+with two attached OpenOCD takes whichever it saw first. `/discover` lists the serials it can see
+(the panel offers them next to the config), and `ocd_serial` pins a board to one — it works for
+CMSIS-DAP probes just the same.
+
+**Flashing** goes through Espressif's `program_esp` for the ESP configs. CircuitPython's
+`firmware.bin` is a whole-flash image and belongs at 0, which is the default;
+`circuitpython-firmware.bin` is the application alone — `POST /ocd/flash?offset=0x10000`.
 
 ## Security
 
@@ -226,6 +260,10 @@ rather than on the open internet.
   the Host or Origin check: reach the agent by IP or hostname, or add `--allow-host`.
 * **`pip install pyserial` says it is installed but the agent says it is missing** — a different
   Python; start the agent with the interpreter you installed into.
+* **`ocd start` on an ESP says "could not find or open device"** — the cable has to go to the
+  board's own USB port, not to a UART adapter, and on an S3 the CircuitPython build has to be
+  one that leaves the JTAG alone (above). On Linux the `303a` rules in `udev/` make the device
+  openable without root.
 * **A board that came back on another port is still `missing`** — the follow works from the
   UID the agent learnt on first contact (`boards` shows it); a board it never saw is only the
   name you typed. Edit the port once, and from then on it is found by UID.

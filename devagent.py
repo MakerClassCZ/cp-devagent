@@ -45,7 +45,7 @@ Endpoints (all take ?board=<id>; with one board configured it is optional)
     GET    /info[?refresh=1]            board identity, probed once and cached
     GET    /snippets                    POST /snippet?id=      canned REPL scripts
     POST   /repl?ms=                    body is code; pasted into the REPL, nothing written
-    POST   /reset?mode=soft|hard        soft reboot, or a real reset (SWD when a probe is up)
+    POST   /reset?mode=soft|hard        soft reboot, or a real reset (over the probe when up)
     GET    /video?w=&fps= · /snapshot?w=  HDMI capture: live MJPEG · one JPEG
     GET    /bootloader/status           POST /bootloader/enter?method=repl|touch|auto
     POST   /uf2?enter=&wait=            body is a .uf2
@@ -79,7 +79,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-AGENT_VERSION = 9
+AGENT_VERSION = 10
 LOG_KEEP = 512 * 1024              # chars of console history kept for /serial/tail
 BUF_KEEP = 256 * 1024              # chars of unread console output kept for /serial/read
 RELINK_EVERY = 2.0                 # s between looks for a board's port/drive under a new name
@@ -143,14 +143,115 @@ def at_prompt(text):
     """True when the board's last words are the REPL prompt."""
     return text.rstrip().endswith(">>>")
 _FFMPEG_OK = None                                    # ffmpeg present? probed once
+# What OpenOCD needs for a board family: its interface and target config, the speed to ask
+# for, and which OpenOCD build knows the target. "arm" is --openocd (for the RP2 chips, the
+# Raspberry Pi build); "esp" is Espressif's, installed with the ESP-IDF. A host with both
+# kinds of board needs both binaries, so the choice belongs to the config, not to one flag.
+OcdCfg = collections.namedtuple("OcdCfg", "interface target speed build")
 OCD_CFGS = {
-    "rp2350": ("interface/cmsis-dap.cfg", "target/rp2350.cfg", "adapter speed 5000"),
-    "rp2040": ("interface/cmsis-dap.cfg", "target/rp2040.cfg", "adapter speed 5000"),
+    "rp2350": OcdCfg("interface/cmsis-dap.cfg", "target/rp2350.cfg", 5000, "arm"),
+    "rp2040": OcdCfg("interface/cmsis-dap.cfg", "target/rp2040.cfg", 5000, "arm"),
+    # These ESP chips carry the JTAG inside the chip, on the same USB device as the console:
+    # the board's own cable is the probe, there is nothing to wire. The ESP32-S3 is the
+    # exception - that USB peripheral and the native-USB one share the chip's single USB PHY,
+    # so a CircuitPython that shows a CIRCUITPY drive holds the PHY and the JTAG is not on
+    # the bus at all. An S3 built with CIRCUITPY_ESP_USB_SERIAL_JTAG = 1 (console on the JTAG
+    # device, files over the web workflow) debugs; a stock S3 build does not.
+    "esp32c3": OcdCfg("interface/esp_usb_jtag.cfg", "target/esp32c3.cfg", 40000, "esp"),
+    "esp32c6": OcdCfg("interface/esp_usb_jtag.cfg", "target/esp32c6.cfg", 40000, "esp"),
+    "esp32c61": OcdCfg("interface/esp_usb_jtag.cfg", "target/esp32c61.cfg", 40000, "esp"),
+    "esp32h2": OcdCfg("interface/esp_usb_jtag.cfg", "target/esp32h2.cfg", 40000, "esp"),
+    "esp32p4": OcdCfg("interface/esp_usb_jtag.cfg", "target/esp32p4.cfg", 40000, "esp"),
+    "esp32s3": OcdCfg("interface/esp_usb_jtag.cfg", "target/esp32s3.cfg", 40000, "esp"),
+    # The ESP32 and the ESP32-S2 have no such USB peripheral, and an S3 that keeps its drive
+    # has given it away: those are debugged over a wired adapter on the JTAG pins - an
+    # ESP-Prog, or any FT2232 board. The S3 also needs its DIS_USB_JTAG eFuse burnt first,
+    # which moves JTAG to GPIO39-42 for good.
+    "esp32-ftdi": OcdCfg("interface/ftdi/esp_ftdi.cfg", "target/esp32.cfg", 20000, "esp"),
+    "esp32s2-ftdi": OcdCfg("interface/ftdi/esp_ftdi.cfg", "target/esp32s2.cfg", 20000, "esp"),
+    "esp32s3-ftdi": OcdCfg("interface/ftdi/esp_ftdi.cfg", "target/esp32s3.cfg", 20000, "esp"),
 }
+_OPENOCD_ESP = ()                                    # find_openocd_esp() result; () = not looked
+
 AUTORUN = ("code.py", "main.py", "code.txt", "main.txt", "boot.py")
 BOOTLOADER_MARKERS = ("RunMode.BOOTLOADER", "on_next_reset", "reset_to_bootloader")
 
 
+def find_openocd_esp():
+    """Espressif's OpenOCD build, the one that knows the ESP targets. The IDF installer puts
+    it under IDF_TOOLS_PATH (~/.espressif unless set), and `. export.sh` points
+    OPENOCD_SCRIPTS at the same install. None when neither is there."""
+    global _OPENOCD_ESP
+    if _OPENOCD_ESP != ():
+        return _OPENOCD_ESP
+    name = "openocd.exe" if os.name == "nt" else "openocd"
+    found = None
+    scripts = os.environ.get("OPENOCD_SCRIPTS")      # <install>/share/openocd/scripts
+    if scripts:
+        binary = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(scripts))),
+                              "bin", name)
+        if os.path.isfile(binary):
+            found = binary
+    if not found:
+        root = os.environ.get("IDF_TOOLS_PATH") or os.path.expanduser("~/.espressif")
+        # versions sit side by side and their directory names end in the build date, so the
+        # last one sorted is the newest
+        installed = sorted(glob.glob(os.path.join(root, "tools", "openocd-esp32", "*",
+                                                  "openocd-esp32", "bin", name)))
+        found = installed[-1] if installed else None
+    _OPENOCD_ESP = found
+    return found
+
+
+def openocd_bin(build):
+    """The OpenOCD to run for a config. It may not exist - ocd_missing() says so."""
+    if build != "esp":
+        return ARGS.openocd
+    return ARGS.openocd_esp or find_openocd_esp() or ARGS.openocd
+
+
+def ocd_missing(binary, build):
+    """Why that OpenOCD cannot be run, or None."""
+    if shutil.which(binary) is not None:
+        return None
+    if build == "esp":
+        return ("openocd for the ESP targets not found (%s): install it with the ESP-IDF "
+                "(python tools/idf_tools.py install openocd-esp32), or pass --openocd-esp PATH"
+                % binary)
+    return "openocd not found on PATH (%s)" % binary
+
+
+def openocd_builds():
+    """The binary behind each kind of config, and whether it is really there."""
+    builds = {}
+    for cfg in OCD_CFGS.values():
+        if cfg.build not in builds:
+            binary = openocd_bin(cfg.build)
+            builds[cfg.build] = {"bin": binary, "found": shutil.which(binary) is not None}
+    return builds
+
+
+def esp_jtag_serials():
+    """Serial numbers of the ESP built-in JTAG devices on this host, so a board can be given
+    the right one: they are all 303a:1001, and with two attached OpenOCD takes whichever it
+    sees first. Skipped while a board holds a probe - listing opens every device, and a live
+    debug session should not be disturbed by someone refreshing the panel."""
+    binary = openocd_bin("esp")
+    if shutil.which(binary) is None:
+        return []
+    with BOARDS_LOCK:
+        boards = list(BOARDS.values())
+    for b in boards:
+        if b.ocd_running():
+            return []
+    try:
+        r = subprocess.run([binary, "-f", "interface/esp_usb_jtag.cfg",
+                            "-c", "espusbjtag list_devs", "-c", "shutdown"],
+                           capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return re.findall(r"esp_usb_jtag: serial \((.*)\)",
+                      (r.stdout + r.stderr).decode("utf-8", "replace"))
 def autorun_guard(name, body):
     """Refuse the boot loop: an auto-run file that asks for the bootloader re-enters it on
     every boot, and only a flash-erase UF2 gets you out. Returns why, or None if safe."""
@@ -309,6 +410,20 @@ def qint(q, key, default, lo=0, hi=None):
     return v
 
 
+def qaddr(q, key, default):
+    """?key= as a flash address: 0x10000 and 65536 both work."""
+    raw = (q.get(key) or [None])[0]
+    if raw is None or raw == "":
+        return default
+    try:
+        v = int(raw, 0)
+    except ValueError:
+        raise BadRequest("?%s must be an address, e.g. 0x10000" % key)
+    if not 0 <= v < (1 << 32):
+        raise BadRequest("?%s is out of range" % key)
+    return v
+
+
 def qfloat(q, key, default, lo=0.0, hi=None):
     raw = (q.get(key) or [None])[0]
     if raw is None or raw == "":
@@ -380,7 +495,8 @@ class Board:
     agent can serve several at once without them stepping on each other."""
 
     def __init__(self, id, label=None, path=None, port=None, baud=115200,
-                 ocd=None, index=0, fs="auto", video=None, video_size=None, uid=None):
+                 ocd=None, index=0, fs="auto", video=None, video_size=None, uid=None,
+                 ocd_serial=None):
         if not isinstance(id, str) or not id.strip():
             raise ValueError("board id is required")
         self.id = id.strip()
@@ -398,9 +514,15 @@ class Board:
             raise ValueError("baud %d is not a serial speed" % self.baud)
         if not 0 <= self.index < 64:
             raise ValueError("index must be 0..63 (it picks the OpenOCD ports)")
-        self.ocd = ocd or None                       # None | "rp2040" | "rp2350"
+        self.ocd = ocd or None                       # a key of OCD_CFGS
         if self.ocd is not None and self.ocd not in OCD_CFGS:
             raise ValueError("ocd must be one of %s" % sorted(OCD_CFGS))
+        # Which probe, when more than one answers to that config: every ESP built-in JTAG is
+        # 303a:1001, so with two boards attached OpenOCD takes whichever it saw first. The
+        # panel lists the serials it can see (discover: esp_jtag).
+        self.ocd_serial = str(ocd_serial).strip() if ocd_serial else None
+        if self.ocd_serial and not re.fullmatch(r"[\w.:-]{1,64}", self.ocd_serial):
+            raise ValueError("ocd_serial: letters, digits and . : _ - only")
         self.fs = fs or "auto"
         if self.fs not in ("auto", "msc", "repl"):
             raise ValueError("fs must be auto, msc or repl")
@@ -438,8 +560,9 @@ class Board:
     # ---- serialisation ----
     def to_json(self):
         return {"id": self.id, "label": self.label, "path": self.path, "port": self.port,
-                "baud": self.baud, "ocd": self.ocd, "fs": self.fs, "video": self.video,
-                "video_size": self.video_size, "index": self.index, "uid": self.uid}
+                "baud": self.baud, "ocd": self.ocd, "ocd_serial": self.ocd_serial,
+                "fs": self.fs, "video": self.video, "video_size": self.video_size,
+                "index": self.index, "uid": self.uid}
 
     def status(self):
         self.relink()
@@ -640,7 +763,8 @@ class Board:
                     n = s.in_waiting
                     data = s.read(n if n else 1)
                 except Exception:
-                    self.ser = None
+                    self.close_serial()          # close it: dropping the reference alone can
+                                                 # leave the handle open and the port unopenable
         if data:
             self._ingest(data.decode("utf-8", "replace"))
         elif s is None:
@@ -881,7 +1005,7 @@ class Board:
         return info
 
     def reset(self, mode="soft"):
-        """soft = Ctrl-D (re-runs code.py). hard = a real reset: over SWD when a probe is
+        """soft = Ctrl-D (re-runs code.py). hard = a real reset: over the probe when one is
         running, otherwise microcontroller.reset() from the REPL."""
         err = self.console_error() if (mode == "soft" or not self.ocd_running()) else None
         if err:
@@ -894,9 +1018,9 @@ class Board:
             return {"mode": "soft"}
         if self.ocd_running():
             try:
-                return {"mode": "hard", "via": "swd", "output": self.ocd_tcl("reset run")}
+                return {"mode": "hard", "via": "probe", "output": self.ocd_tcl("reset run")}
             except Exception as e:
-                return {"mode": "hard", "via": "swd", "error": repr(e)}
+                return {"mode": "hard", "via": "probe", "error": repr(e)}
         self.send(b"\x03")
         time.sleep(0.25)
         self.send(b"import microcontroller; microcontroller.reset()\r\n")
@@ -1027,18 +1151,21 @@ class Board:
         spec = OCD_CFGS.get(name or "")
         if spec is None:
             return {"error": "no OpenOCD config for this board (set one: %s)" % sorted(OCD_CFGS)}
-        if shutil.which(ARGS.openocd) is None:
-            return {"error": "openocd not found on PATH (%s)" % ARGS.openocd}
-        iface, target, speed = spec
+        binary = openocd_bin(spec.build)
+        why = ocd_missing(binary, spec.build)
+        if why:
+            return {"error": why}
         p = self.ocd_ports()
-        cmd = [ARGS.openocd, "-f", iface, "-f", target, "-c", speed, "-c", "bindto %s" % ARGS.ocd_bind,
-               "-c", "gdb_port %d" % p["gdb"], "-c", "telnet_port %d" % p["telnet"],
-               "-c", "tcl_port %d" % p["tcl"]]
+        cmd = ([binary, "-f", spec.interface] + self.ocd_select()
+               + ["-f", spec.target, "-c", "adapter speed %d" % spec.speed,
+                  "-c", "bindto %s" % ARGS.ocd_bind,
+                  "-c", "gdb_port %d" % p["gdb"], "-c", "telnet_port %d" % p["telnet"],
+                  "-c", "tcl_port %d" % p["tcl"]])
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL)
         except Exception as e:
-            return {"error": "cannot start %s: %s" % (ARGS.openocd, e)}
+            return {"error": "cannot start %s: %s" % (binary, e)}
         # its output is kept (last lines) instead of thrown away: "Can't find target/rp2350.cfg"
         # and "unable to open CMSIS-DAP device" are the two real reasons it dies on Linux
         self.ocd_tail = collections.deque(maxlen=40)
@@ -1046,9 +1173,15 @@ class Board:
         time.sleep(1.2)
         if proc.poll() is not None:
             return {"error": "openocd exited immediately (rc=%s): %s"
-                    % (proc.returncode, self.ocd_hint(self.ocd_log())), "log": self.ocd_log()}
+                    % (proc.returncode, self.ocd_hint(self.ocd_log())), "log": self.ocd_log(),
+                    "bin": binary}
         self.ocd_proc = proc
-        return {"running": True, "pid": proc.pid, "cfg": name, "ports": p}
+        return {"running": True, "pid": proc.pid, "cfg": name, "ports": p, "bin": binary}
+
+    def ocd_select(self):
+        """The -c that picks THIS board's probe. It goes after the interface config: the
+        driver has to be chosen before its serial can be set."""
+        return ["-c", "adapter serial %s" % self.ocd_serial] if self.ocd_serial else []
 
     @staticmethod
     def _ocd_drain(proc, tail):
@@ -1064,9 +1197,16 @@ class Board:
         if "can't find" in low and ".cfg" in low:
             return ("this OpenOCD lacks the config file (see the log) - for RP2040/RP2350 use "
                     "the Raspberry Pi build: https://github.com/raspberrypi/openocd")
+        if "could not find or open device" in low or "device not found" in low:
+            return ("no ESP USB JTAG on the bus: the cable has to go to the board's own USB "
+                    "port (not a UART adapter), and on an ESP32-S3 a CircuitPython build with "
+                    "a CIRCUITPY drive holds that USB peripheral - it needs a build with "
+                    "CIRCUITPY_ESP_USB_SERIAL_JTAG = 1. On Linux, add the udev rules.")
         if "unable to open" in low or "libusb_open" in low or "permission" in low:
             return ("cannot open the debug probe - on Linux add the udev rules "
                     "(udev/99-circuitpython.rules here, or OpenOCD's contrib/60-openocd.rules)")
+        if "scan chain interrogation failed" in low or "idcode" in low:
+            return "the chip did not answer as this target: is the ocd config its chip?"
         if "address already in use" in low:
             return "its ports are held by another OpenOCD (an orphan from before?)"
         return log.strip().splitlines()[-1] if log.strip() else "probe attached? target powered?"
@@ -1129,35 +1269,52 @@ class Board:
             s.close()
         return out.decode("utf-8", "replace")
 
-    def ocd_flash(self, body, verify=True, reset=True):
+    def ocd_flash(self, body, verify=True, reset=True, offset=0):
         """Firmware arrives over HTTP because OpenOCD cannot see the caller's filesystem."""
-        suffix = ".elf" if body[:4] == b"\x7fELF" else ".bin"
+        is_elf = body[:4] == b"\x7fELF"
+        suffix = ".elf" if is_elf else ".bin"
         fd, path = tempfile.mkstemp(prefix="devagent-fw-", suffix=suffix)
         with os.fdopen(fd, "wb") as f:
             f.write(body)
+        spec = OCD_CFGS.get(self.ocd or "")
         try:
-            verb = "program {%s}%s%s" % (path.replace("\\", "/"), " verify" if verify else "",
-                                         " reset" if reset else "")   # {}: a path with a space
+            if spec is not None and spec.build == "esp":
+                # Espressif's own command, the one that knows the flash of every ESP chip. A
+                # raw image needs the address it goes to: CircuitPython's firmware.bin is a
+                # whole-flash image and belongs at 0, its circuitpython-firmware.bin is the
+                # application alone and belongs at 0x10000 (?offset=).
+                verb = "program_esp {%s}%s%s%s" % (path.replace("\\", "/"),
+                                                   "" if is_elf else " 0x%x" % offset,
+                                                   " verify" if verify else "",
+                                                   " reset" if reset else "")
+            else:
+                verb = "program {%s}%s%s" % (path.replace("\\", "/"), " verify" if verify else "",
+                                             " reset" if reset else "")   # {}: a path with a space
             if self.ocd_running():
                 out = self.ocd_telnet(["halt", verb])
             else:
-                spec = OCD_CFGS.get(self.ocd or "")
                 if spec is None:
                     return {"error": "no OpenOCD config for this board, and none running"}
-                if shutil.which(ARGS.openocd) is None:
-                    return {"error": "openocd not found on PATH (%s)" % ARGS.openocd}
-                iface, target, speed = spec
-                r = subprocess.run([ARGS.openocd, "-f", iface, "-f", target, "-c", speed,
-                                    "-c", "%s exit" % verb], capture_output=True, timeout=600,
+                binary = openocd_bin(spec.build)
+                why = ocd_missing(binary, spec.build)
+                if why:
+                    return {"error": why}
+                r = subprocess.run([binary, "-f", spec.interface] + self.ocd_select()
+                                   + ["-f", spec.target, "-c", "adapter speed %d" % spec.speed,
+                                      "-c", "%s exit" % verb], capture_output=True, timeout=600,
                                    stdin=subprocess.DEVNULL)
                 out = (r.stdout + r.stderr).decode("utf-8", "replace")
-            ok = ("Verified OK" in out) or ("** Programming Finished **" in out)
+            # "Verified OK" is the generic command's word for it; program_esp says "Verify OK",
+            # times its "Programming Finished", and skips a flash that already holds the image.
+            ok = any(word in out for word in ("Verified OK", "** Verify OK **",
+                                              "** Programming Finished",
+                                              "** Existing flash content matches **"))
             return {"ok": ok, "bytes": len(body), "output": out[-4000:],
                     "error": None if ok else self.ocd_hint(out)}
         except subprocess.TimeoutExpired:
             return {"error": "openocd did not finish within 10 minutes"}
         except OSError as e:
-            return {"error": "cannot run %s: %s" % (ARGS.openocd, e)}
+            return {"error": "cannot run openocd: %s" % e}
         finally:
             try:
                 os.unlink(path)
@@ -1177,9 +1334,21 @@ class Board:
             time.sleep(0.2)
             self.send(b"import microcontroller\r\n")
             time.sleep(0.2)
-            self.send(b"microcontroller.on_next_reset(microcontroller.RunMode.BOOTLOADER)\r\n")
+            # On an ESP32-S2/S3, BOOTLOADER is the ROM's DFU mode, which drops off USB with no
+            # drive; TinyUF2 is RunMode.UF2. Everywhere else BOOTLOADER is the UF2 drive (or the
+            # only bootloader), and some ports ignore UF2, so ask for it only on those two chips.
+            self.send(b"microcontroller.on_next_reset(microcontroller.RunMode.UF2 if any("
+                      b"c in __import__('os').uname().machine for c in ('ESP32S2', 'ESP32S3')) "
+                      b"else microcontroller.RunMode.BOOTLOADER)\r\n")
             time.sleep(0.2)
             self.send(b"microcontroller.reset()\r\n")
+            # The board is about to leave the bus. Let go of the port the same way the touch
+            # route below does: a handle kept across the disconnect goes stale, and on Windows
+            # the device coming back under the SAME name is then refused with "access denied"
+            # (which reads as "held by another program") until the agent restarts.
+            time.sleep(0.2)
+            with self.ser_lock:
+                self.close_serial()
         touch_error = None
         if method in ("touch", "auto") and serial is not None and self.port:
             with self.ser_lock:                       # keeps the reader from reopening the port
@@ -1534,7 +1703,8 @@ def add_board(spec):
             idx = next(i for i in range(64) if i not in used)
         new = Board(id=bid, label=spec.get("label"), path=spec.get("path"),
                     port=spec.get("port"), baud=spec.get("baud", 115200),
-                    ocd=spec.get("ocd"), fs=spec.get("fs", "auto"),
+                    ocd=spec.get("ocd"), ocd_serial=spec.get("ocd_serial"),
+                    fs=spec.get("fs", "auto"),
                     video=spec.get("video"), video_size=spec.get("video_size"),
                     index=idx, uid=spec.get("uid"))   # raises on a bad value: old stays as it was
         if old and new.to_json() == old.to_json():
@@ -1908,6 +2078,7 @@ def discover():
         drives.append(dict({"path": root, "circuitpy": ident is not None}, **(ident or {})))
     vid = video_probe()
     return {"serial": ports, "drives": drives, "openocd_cfgs": sorted(OCD_CFGS),
+            "openocd": openocd_builds(), "esp_jtag": esp_jtag_serials(),
             "video": vid["devices"], "ffmpeg": vid["ffmpeg"],
             "video_error": vid.get("error"), "video_raw": vid.get("raw")}
 
@@ -2365,7 +2536,8 @@ class Handler(BaseHTTPRequestHandler):
             if not body:
                 return self._json(400, {"error": "body must be the firmware image"})
             return self._result(b.ocd_flash(body, qflag(q, "verify", True),
-                                            qflag(q, "reset", True)), failed=502)
+                                            qflag(q, "reset", True),
+                                            qaddr(q, "offset", 0)), failed=502)
         if u.path == "/mkdir":
             name = qstr(q, "name")
             b.mkdir(name)
@@ -2406,7 +2578,8 @@ def parse_add(spec):
         raise ValueError("empty")
     if "=" not in words[0]:
         words[0] = "id=" + words[0]
-    keys = ("id", "label", "path", "port", "baud", "ocd", "fs", "index", "video", "video_size")
+    keys = ("id", "label", "path", "port", "baud", "ocd", "ocd_serial", "fs", "index",
+            "video", "video_size")
     d = {}
     for w in words:
         key, eq, val = w.partition("=")
@@ -2476,14 +2649,18 @@ def main():
                     help="largest request body accepted (files, firmware); default 64")
     ap.add_argument("--ocd-bind", default="127.0.0.1", metavar="ADDR",
                     help="address OpenOCD's gdb/telnet/tcl ports listen on (default: local)")
-    ap.add_argument("--openocd", default="openocd")
+    ap.add_argument("--openocd", default="openocd",
+                    help="OpenOCD for the rp2040/rp2350 configs (the Raspberry Pi build)")
+    ap.add_argument("--openocd-esp", default=None, metavar="PATH",
+                    help="OpenOCD for the esp* configs; by default the one the ESP-IDF "
+                         "installed under IDF_TOOLS_PATH (~/.espressif)")
     ap.add_argument("--ffmpeg", default="ffmpeg",
                     help="ffmpeg used for HDMI-capture video (a board's 'video' device)")
     ap.add_argument("--add", action="append", default=[], metavar="SPEC",
                     help="add or edit a board from the command line: 'ID key=value ...' with "
-                         "the keys of the panel form (path, port, baud, ocd, fs, index, video, "
-                         "video_size, label), e.g. 'jam path=O:\\ port=COM4 ocd=rp2350'; "
-                         "repeatable")
+                         "the keys of the panel form (path, port, baud, ocd, ocd_serial, fs, "
+                         "index, video, video_size, label), e.g. 'jam path=O:\\ port=COM4 "
+                         "ocd=rp2350'; repeatable")
     ap.add_argument("--replace", action="store_true",
                     help="if another devagent holds the port, ask it to exit and take over")
     ARGS = ap.parse_args()
@@ -2512,6 +2689,8 @@ def main():
             return 1
 
     ARGS.openocd = os.path.expanduser(ARGS.openocd)
+    if ARGS.openocd_esp:
+        ARGS.openocd_esp = os.path.expanduser(ARGS.openocd_esp)
     ARGS.ffmpeg = os.path.expanduser(ARGS.ffmpeg)
     load_config()
     if not is_loopback(ARGS.bind) and not TOKEN and not ARGS.open:
