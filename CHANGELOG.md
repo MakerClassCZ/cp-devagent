@@ -29,6 +29,11 @@ send instead.
   was up, 2 safe mode, 3 an exception.
 * **`cp_mcp.py --attach URL`**, the lab's MCP server on one board, and an agent skill
   (`devagent_client.py skill install`).
+* **The commands are the lab's.** `exec`, `display`, `put` of a folder, `read --wait TEXT`, `interrupt` and
+  `reload` are the same words, options and exit status as in the lab's `cpapi.py`, and `--timeout` is in
+  seconds. The older names and `--ms` still work. `run` has the options of `cpapi.py run` (`--wait`, `--png`,
+  `--runs`, a folder in place of a file), and waits 30 s, not 8. `devagent.py` and the client have `--version`;
+  `devagent.py` ends with 64 for wrong arguments.
 * **ESP boards on their own USB (C3, C6 ...).** Closing the port reset the chip, so each file request on a
   board with no drive did, and the next write failed. The port now stays open for files and is closed
   without a reset. `/discover` lists the built-in JTAGs also on Windows. A console that is dead because

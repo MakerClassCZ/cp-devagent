@@ -13,6 +13,12 @@ A board's API is the control API of [CP Desktop Lab](https://github.com/MakerCla
 which runs CircuitPython on a computer: a script, a test or an AI agent written for the lab's
 virtual board drives a real one behind devagent, and the other way round.
 
+| Question | Tool |
+|---|---|
+| does it work on a real board: files, REPL, screen, flashing, a debug probe, over the network | devagent |
+| does a program work, without a board | [CP Desktop Lab](https://github.com/MakerClassCZ/cp-desktop-lab) |
+| where the flash and RAM of a CircuitPython build go, which line a crash address is | [circsnug](https://github.com/MakerClassCZ/circsnug) |
+
     host with the boards                       anywhere on the network
     ┌────────────────────────────────┐         ┌─────────────────────────────┐
     │ devagent.py  :8100             │◀──HTTP──▶│ browser  → the panel        │
@@ -45,7 +51,7 @@ a network without one — `--open` is the deliberate exception for a network you
 Then, from anywhere:
 
     python devagent_client.py --host 192.168.1.50 --token SECRET list
-    python devagent_client.py --host 192.168.1.50 --token SECRET run game.py --ms 10000
+    python devagent_client.py --host 192.168.1.50 --token SECRET run game.py --timeout 10
     curl -H 'Authorization: Bearer SECRET' http://192.168.1.50:8100/boards/jam/api/display -o screen.png
 
 No hardware at hand? `python tests/fakeboard.py` prints a port and a drive to `--add`: a pty
@@ -102,25 +108,36 @@ It needs `cpapi.py` beside it, the lab's client.
 
     devagent_client.py --host H [--port 8100] [--board ID] [--token T] COMMAND ...
 
-    health · version · ports · boards · board [KEY=VALUE ...] · forget [ID] · info · reset [soft|hard]
-    note · note "what I am doing" · note clear        (a courtesy note on the board, shown with its age)
-    list [--dir D] [--recursive] · get FILE · put FILE [REMOTE] [--force] · puttree DIR [REMOTE]
-    rm FILE · mkdir DIR · rmdir DIR [--recursive] · free
-    run FILE [--as code.py] [--ms 8000]      upload, start it once, print its console until it ends
-    repl "CODE" [--ms 6000]                  run in the REPL, nothing written to the board
-    read [--ms N] · tail [--from N] · write TEXT · reboot
-    snippets · snippet ID · snapshot [FILE.png]
-    bootloader [enter [repl|touch|auto]] · uf2 FILE · ocd start [CFG]|status|stop · ocd cmd "halt" · flash FILE.elf
-    shell                                    the same commands at a prompt (Tab completion, history)
+The same commands as the lab's `cpapi.py` has (there with the program's or the board's URL first):
+
+    info · list [FOLDER] [--recursive] · get FILE [LOCAL] · rm PATH [--recursive] · mkdir FOLDER
+    put LOCAL [REMOTE] [--reload]            a file or a folder; REMOTE is its name there, or FOLDER/
+    run CODE [--timeout 30] [--wait TEXT]    a file as code.py (--as NAME) or a folder, started once; its console
+        [--png FILE] [--runs N]              until it ends; --png saves the display after
+    exec CODE [--interrupt] [--timeout 10]   run in the REPL, nothing written; --interrupt stops a running program
+    read [--timeout 1.5] [--wait TEXT]       the console from now on; --since N from a run's start (`reload` prints N)
+    write TEXT · interrupt · reload · display [FILE.png]
     console                                  a raw terminal on the board's REPL; Ctrl-] leaves
+
+What only a real board and the agent have:
+
+    health · version · ports · boards · board [KEY=VALUE ...] · forget [ID] · free · reset [soft|hard]
+    note · note "what I am doing" · note clear        (a courtesy note on the board, shown with its age)
+    snippets · snippet ID · bootloader [enter [repl|touch|auto]] · uf2 FILE
+    ocd start [CFG]|status|stop · ocd cmd "halt" · flash FILE.elf
+    shell                                    the same commands at a prompt (Tab completion, history)
     skill install [DIR...]                   the agent skill, for Claude Code and Codex
+
+`COMMAND --help` has the options. The older names still work: `repl` (`exec --interrupt`), `snapshot`
+(`display`), `puttree` (`put`), `rmdir` (`rm`), `reboot` (`reload`), `tail`, `list --dir D`, and `--ms N` for
+`--timeout` in milliseconds.
 
 `--board` is optional while one board is configured. `DEVAGENT_TOKEN` stands in for `--token`.
 
 | exit status | |
 |---|---|
 | 0 | done |
-| 1 | the agent refused (`error: <what> (HTTP <status>)`), or `run`: the program still ran when the time was up |
+| 1 | the agent refused (`error: <what> (HTTP <status>)`), `exec`: the code raised, `read --wait`: the text did not come, or `run`: the program still ran when the time was up |
 | 2 | `run`: the board is in safe mode |
 | 3 | `run`: the program ended in an exception |
 | 64 | wrong arguments |
@@ -146,7 +163,7 @@ A board is the lab's `cpapi.Board` (`help(cpapi.Board)`), times in seconds, with
 `CIRCUITPY_API_TOKEN`).
 
 `console` is what `screen`/`tio` are on a local serial port, through the agent. It is a terminal,
-not a recorder — to capture a run use `run`/`repl`, or `tail` from a script.
+not a recorder — to capture a run use `run`/`exec`, or `read --wait` from a script.
 
 ## For AI agents
 

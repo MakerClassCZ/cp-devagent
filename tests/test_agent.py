@@ -627,6 +627,25 @@ class Client(unittest.TestCase):
         self.assertEqual(r.returncode, 69); self.assertIn("unreachable", r.stderr)
         self.assertEqual(run("frobnicate").returncode, 64)
         self.assertEqual(run("get").returncode, 64)
+        self.assertEqual(run("--version").returncode, 0)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "x.txt"), "wb") as f:
+                f.write(b"one")
+            for put, at in ((["put", os.path.join(d, "x.txt"), "cli/"], "cli/x.txt"),
+                            (["puttree", d, "cli/old"], "cli/old/x.txt"), (["puttree", d], "x.txt")):
+                r = run(*put)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(run("get", at).stdout, "one", put)
+        new, old = run("list", "cli", "--recursive"), run("list", "--dir", "cli", "--recursive")
+        self.assertIn("cli/old/x.txt", new.stdout); self.assertEqual(new.stdout, old.stdout)
+        self.assertEqual(run("rmdir", "cli").returncode, 1)
+        self.assertEqual((run("rmdir", "cli", "--recursive").returncode, run("rm", "x.txt").returncode), (0, 0))
+        r = run("read", "--ms", "300")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = run("tail", "--from", "0")
+        self.assertIn("next offset", r.stderr)
+        r = run("note", "a test"); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("a test", run("boards").stdout); self.assertEqual(run("note", "clear").returncode, 0)
 
 
 if __name__ == "__main__":

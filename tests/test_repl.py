@@ -181,13 +181,16 @@ class CommandLine(unittest.TestCase):
     def test_repl(self):
         r = self.cli("repl", "print('a')\n6 * 7")
         self.assertEqual((r.returncode, r.stdout), (0, "a\n42\n"), r.stderr)
+        r = self.cli("exec", "6 * 7", "--timeout", "8")
+        self.assertEqual((r.returncode, r.stdout), (0, "42\n"), r.stderr)
         r = self.cli("repl", "1/0")
         self.assertEqual(r.returncode, 1); self.assertIn("ZeroDivisionError", r.stderr)
 
     def test_run_and_its_status(self):
         for text, ms, want, says in (("print('fine')\n", "8000", 0, "fine"), ("1/0\n", "8000", 3, "ZeroDivisionError"),
                                      (LOOP, "1000", 1, "Hello"), (LOOP.replace("Hello", "~~END~~"), "20000", 0, "~~END~~")):
-            r = self.cli("run", self.script(text), "--ms", ms)
+            r = self.cli("run", self.script(text), "--timeout", "%g" % (int(ms) / 1000)) if want else \
+                self.cli("run", self.script(text), "--ms", ms)
             self.assertEqual(r.returncode, want, (text, r.stdout, r.stderr)); self.assertIn(says, r.stdout)
 
     def test_the_labs_own_command_line(self):

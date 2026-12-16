@@ -5,8 +5,8 @@ with Board.launch("circuitpython", "CIRCUITPY") as b:
     b.wait("Hello")
     print(b.state())
 
-From the command line, one run of a script: python3 cpapi.py run PROGRAM CODE (run --help);
-programs started by hand on one Bluetooth air: python3 cpapi.py air PORT PORT... (air --help).
+From the command line: python3 cpapi.py --help. `run PROGRAM CODE` is one run of a script; `list`,
+`get`, `put`, `exec`, `read`, `display` and the rest take a running program's or a board's URL.
 """
 
 import http.client
@@ -765,6 +765,22 @@ class Board:
         if not r["matches_sent"]:
             raise OSError("%s: what is on the drive is not what was sent" % path)
         return r
+
+    def put_tree(self, local_dir, remote_dir="", interrupt=False, force=False):
+        """Writes a folder's files into remote_dir (default: the drive's root), making its folders:
+        {path on the drive: write_file's answer}."""
+        out = {}
+        for root, folders, files in os.walk(local_dir):
+            folders.sort()
+            rel = os.path.relpath(root, local_dir).replace(os.sep, "/")
+            to = "/".join(p for p in (remote_dir, "" if rel == "." else rel) if p)
+            if to:
+                self.make_dir(to, interrupt=interrupt)
+            for n in sorted(files):
+                path = to + "/" + n if to else n
+                with open(os.path.join(root, n), "rb") as f:
+                    out[path] = self.write_file(path, f.read(), interrupt=interrupt, force=force)
+        return out
 
     def delete_file(self, path, recursive=False, interrupt=False):
         """Deletes a file or a folder; recursive: a folder with what is in it."""
@@ -2717,25 +2733,25 @@ class bluefruit:
         return bluefruit._packet(b"!A" + struct.pack("<fff", x, y, z))
 
 
-def _attached(url, code):
-    """The board at url with code (a file as code.py, or a folder's files) on its drive, started."""
-    b = Board.attach(url, os.environ.get("CIRCUITPY_API_TOKEN", ""))
+def _started(b, code, name="code.py", force=False):
+    """The board with code (a file as name, or a folder's files) on its drive, started."""
     b.retry = 0
     b.stderr = []
-    files = {"code.py": code}
+    files = {name: code}
     if os.path.isdir(code):
         files = {}
         for d, _, names in os.walk(code):
             for n in names:
                 path = os.path.join(d, n)
                 files[os.path.relpath(path, code).replace(os.sep, "/")] = path
-    start = files.pop("code.py", None)
+    start = name if name in files else "code.py" if "code.py" in files else None
+    source = files.pop(start, None)
     if files:
         b.run("None", interrupt=True)  # at the REPL no file starts code.py early
-        for name in sorted(files):
-            b.write_file(name, open(files[name], "rb").read(), interrupt=True)
+        for path in sorted(files):
+            b.write_file(path, open(files[path], "rb").read(), interrupt=True, force=force)
     if start:
-        b.write_file("code.py", open(start, "rb").read(), reload=True)
+        b.write_file(start, open(source, "rb").read(), reload=True, force=force)
     else:
         b.skip()
         b.reload()
@@ -2756,10 +2772,10 @@ def _drawn(b, name, still=0.3, limit=2):
     return data
 
 
-def _until(b, texts, timeout):
+def _until(b, texts, timeout, end_line=False):
     """(the console read on from where b was, the first of texts in it or None) within timeout.
     Read as it comes, so the text before a hard fault's reset is kept; a program that has ended
-    ends it too."""
+    ends it too, and with end_line the line ~~END~~."""
     out, end = "", time.time() + timeout
     while True:
         try:
@@ -2769,14 +2785,40 @@ def _until(b, texts, timeout):
         b.offset = r["next"]
         out += r["data"]
         seen = next((t for t in texts if t in out), None)
+        if seen is None and end_line and END_LINE.search(plain(out)):
+            seen = "~~END~~"
         if seen or time.time() > end or (b.process is not None and b.process.poll() is not None):
             return out, seen
 
 
-def run(argv):
+def _save_audio(b, path):
+    """run --wav: a line for each recording, the first saved."""
+    recordings = b.audio()
+    for r in recordings:
+        print("--- audio " + r.summary())
+    if recordings:
+        recordings[0].save(path)
+        print("--- audio saved:", path)
+    else:
+        print("--- no audio played")
+
+
+def _show_display(data, a):
+    """run --png and --colors."""
+    if a.png:
+        open(a.png, "wb").write(data)
+        print("--- display saved:", a.png)
+    if a.colors:
+        p = Picture.from_png(data)
+        print("--- %dx%d, pixels per colour" % (p.width, p.height))
+        for c, n in sorted(p.count_colors().items(), key=lambda x: -x[1]):
+            print("0x%06x %d" % (c, n))
+
+
+def run(argv, board=None, prog="cpapi.py run"):
     """cpapi.py run PROGRAM CODE: CODE (a .py file as code.py, or a directory as the drive) run
-    headless until code.py ends or --wait's text comes; its console printed, and the display if
-    asked. PROGRAM may be a running one's URL, or a real board's behind a dev agent
+    headless until code.py ends, prints the line ~~END~~, or --wait's text comes; its console
+    printed, and the display if asked. PROGRAM may be a running one's URL, or a real board's behind a dev agent
     (http://HOST:PORT/boards/ID/), its token in CIRCUITPY_API_TOKEN: CODE is then written to its
     drive, over what is there. Exit status 0; 1 when it did not end in time, or the program ended; 2
     after a hard fault; 3 when code.py ended in an exception; 4 when it reported a fail (lab.result);
@@ -2785,9 +2827,22 @@ def run(argv):
     import shutil
     import tempfile
 
-    ap = argparse.ArgumentParser(prog="cpapi.py run", description=run.__doc__)
-    ap.add_argument("program")
+    about = run.__doc__
+    if board is not None:
+        about = (
+            "CODE (a .py file as code.py, or a folder's files) written to the drive, over what is "
+            "there, and started; its console printed until it ends, prints the line ~~END~~, or "
+            "--wait's text comes. Exit status 0; 1 when it did not end in time; 2 in safe mode; 3 "
+            "when it ended in an exception."
+        )
+    ap = argparse.ArgumentParser(prog=prog, description=about)
+    if board is None:
+        ap.add_argument("program")
     ap.add_argument("code")
+    ap.add_argument("--as", dest="name", help="at a URL: the name on the drive (default code.py)")
+    ap.add_argument(
+        "--force", action="store_true", help="at a URL: write what a dev agent refuses"
+    )
     ap.add_argument("--board-file")
     ap.add_argument("--board")
     ap.add_argument("--wait", help="stop at this console text, not when code.py ends")
@@ -2818,7 +2873,7 @@ def run(argv):
     texts = [a.wait] if a.wait else ["Code done running."]
     texts.append("You are in safe mode")
     status = 0
-    attached = a.program.startswith("http://")
+    attached = board is not None or a.program.startswith("http://")
     drive = None
     if not os.path.exists(a.code):
         print("--- no file or folder " + a.code)
@@ -2837,6 +2892,9 @@ def run(argv):
                 name = "code" if option == "code_file" else option.replace("_", "-")
                 print("--- --%s is for a program started here, not for one at a URL" % name)
                 return 64
+    elif a.name or a.force:
+        print("--- --as and --force are for a program or a board at a URL")
+        return 64
     else:
         drive = os.path.join(tempfile.mkdtemp(), "CIRCUITPY")
         if os.path.isdir(a.code):
@@ -2845,9 +2903,12 @@ def run(argv):
             os.makedirs(drive)
             shutil.copy(a.code, os.path.join(drive, "code.py"))
     can = ["after-run", "display"]
+    given = board
     try:
+        if attached and board is None:
+            board = Board.attach(a.program, os.environ.get("CIRCUITPY_API_TOKEN", ""))
         board = (
-            _attached(a.program, a.code)
+            _started(board, a.code, a.name or "code.py", a.force)
             if attached
             else Board.launch(
                 a.program,
@@ -2867,10 +2928,12 @@ def run(argv):
         print("--- " + str(e).strip())
         return 64
     except ApiError as e:
+        if given is not None:
+            raise
         print("--- " + str(e))
         return 1
     except (OSError, http.client.HTTPException) as e:
-        if not attached:
+        if not attached or given is not None:
             raise
         print("--- nothing answers at %s: %s" % (a.program, e))
         return 69
@@ -2883,8 +2946,9 @@ def run(argv):
         for i in range(a.runs):
             if i:
                 b.reload()
-            out, seen = _until(b, texts, a.timeout)
-            print("--- run %d" % (i + 1))
+            out, seen = _until(b, texts, a.timeout, end_line=not a.wait)
+            if a.runs > 1 or not attached:
+                print("--- run %d" % (i + 1))
             print(plain(out).rstrip())
             if seen == "You are in safe mode":
                 status = 2
@@ -2899,7 +2963,7 @@ def run(argv):
                 break
             if "Traceback (most recent call last)" in out:
                 status = 3
-            if not a.wait and "after-run" in can:
+            if not a.wait and seen != "~~END~~" and "after-run" in can:
                 left = b.after_run()
                 reported = left["result"]
                 if reported:
@@ -2917,24 +2981,10 @@ def run(argv):
                         % left["outside_heap_change"]
                     )
         if a.wav and b.process.poll() is None:
-            recordings = b.audio()
-            for r in recordings:
-                print("--- audio " + r.summary())
-            if recordings:
-                recordings[0].save(a.wav)
-                print("--- audio saved:", a.wav)
-            else:
-                print("--- no audio played")
+            _save_audio(b, a.wav)
         if status in (0, 3) and (a.png or a.colors):
-            data = _drawn(b, a.display) if a.wait else b.display(a.display)
-            if a.png:
-                open(a.png, "wb").write(data)
-                print("--- display saved:", a.png)
-            if a.colors:
-                p = Picture.from_png(data)
-                print("--- %dx%d, pixels per colour" % (p.width, p.height))
-                for c, n in sorted(p.count_colors().items(), key=lambda x: -x[1]):
-                    print("0x%06x %d" % (c, n))
+            ended = seen == "Code done running." and not a.wait
+            _show_display(b.display(a.display) if ended else _drawn(b, a.display), a)
         # The backtrace comes on stderr, read on a thread, just before the safe mode's console text.
         end = time.time() + (2 if status == 2 else 0)
         while time.time() < end and not any("hard fault" in x for x in b.stderr):
@@ -3142,7 +3192,7 @@ def air(argv):
             b.info()
         except (ApiError, OSError, http.client.HTTPException) as e:
             print("cpapi.py air: no program at %s: %s" % (b.url, e), file=sys.stderr)
-            return 1
+            return 1 if isinstance(e, ApiError) else EX_UNAVAILABLE
     with Air(*boards) as relay:
         print("on one air: %s (Ctrl-C ends it)" % ", ".join(b.url for b in boards))
         try:
@@ -3240,7 +3290,11 @@ def model(argv):
     if a.owned:
         b.retry = 1  # its program gone: it ends too
     for name, address, path in serve:
-        h = b.attach_model(load(path, a.cls)(), name=name, address=address)
+        try:
+            h = b.attach_model(load(path, a.cls)(), name=name, address=address)
+        except ConnectionRefusedError as e:
+            print("cpapi.py model: no program at %s: %s" % (url, e), file=sys.stderr)
+            return EX_UNAVAILABLE
         print("model %s at 0x%02x serving" % (h.name, h.address), flush=True)
     try:
         b.serve_models()
@@ -3285,16 +3339,366 @@ def skill(argv):
     )
 
 
+# ---- the commands on a program or a board at a URL; a dev agent's command line has them too ----
+
+EX_USAGE, EX_UNAVAILABLE = 64, 69
+
+
+def failed(e, url):
+    """(what to say, the exit status) for what a command raised."""
+    if isinstance(e, ApiError):
+        return "%s (HTTP %d)" % (e.message, e.status), 1
+    if isinstance(e, CircuitPythonError):
+        return plain(e.error).strip(), 1
+    local = (FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError)
+    if isinstance(e, local + (PermissionError, ValueError)) or (
+        type(e) is OSError and not e.errno
+    ):
+        return str(e), 1
+    return "nothing answers at %s (%s)" % (url, e), EX_UNAVAILABLE
+
+
+def _show(x):
+    print(json.dumps(x, indent=1, ensure_ascii=False))
+
+
+def _say(text, end=True):
+    """Console text without its escapes; end: the last line ended."""
+    text = plain(text)
+    sys.stdout.write(text + ("\n" if end and text and not text.endswith("\n") else ""))
+    sys.stdout.flush()
+
+
+def _do_list(b, a):
+    for e in b.list_files(a.folder, a.recursive, interrupt=a.interrupt):
+        size = "" if e["dir"] else e["size"]
+        print("%-40s %s" % (e["path"] + ("/" if e["dir"] else ""), size))
+
+
+def _do_get(b, a):
+    data = b.read_file(a.file, interrupt=a.interrupt)
+    if a.local:
+        with open(a.local, "wb") as f:
+            f.write(data)
+        print("wrote %s (%d B)" % (a.local, len(data)))
+    else:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+
+def _do_put(b, a):
+    folder = os.path.isdir(a.local)
+    name = os.path.basename(os.path.abspath(a.local))
+    to = name if a.remote is None else a.remote
+    if not folder and (to in ("", ".") or to.endswith("/")):
+        to += "/" + name  # into that folder
+    to = "/".join(x for x in to.split("/") if x not in ("", "."))
+    if folder:
+        _show(b.put_tree(a.local, to, interrupt=a.interrupt, force=a.force))
+        if a.reload:
+            b.reload()
+        return
+    with open(a.local, "rb") as f:
+        data = f.read()
+    _show(b.write_file(to, data, reload=a.reload, interrupt=a.interrupt, force=a.force))
+
+
+def _do_rm(b, a):
+    b.delete_file(a.path, recursive=a.recursive, interrupt=a.interrupt)
+    print("deleted " + a.path)
+
+
+def _do_mkdir(b, a):
+    b.make_dir(a.folder, interrupt=a.interrupt)
+    print("created " + a.folder)
+
+
+def _do_exec(b, a):
+    code = sys.stdin.read() if a.code == "-" else a.code
+    r = b.run(code, interrupt=a.interrupt, timeout=a.timeout)
+    _say(r["output"])
+    if r["value"] is not None:
+        _say(r["value"])
+    if not r["ok"]:
+        raise CircuitPythonError(r["error"], r["output"])
+
+
+def _do_read(b, a):
+    if a.since is None:
+        b.skip()
+    else:
+        b.offset = a.since
+    limit = a.timeout if a.timeout is not None else 10 if a.wait else 1.5
+    end, last, matched = time.time() + limit, "\n", False
+    while not matched:
+        text, matched, _ = b.follow(wait=a.wait, timeout=max(0, end - time.time()))
+        _say(text, end=False)
+        last = plain(text)[-1:] or last
+        if time.time() >= end:
+            break
+    if last != "\n":
+        print()
+    if a.since is not None:
+        print("-- next offset: %d" % b.offset, file=sys.stderr)
+    if a.wait and not matched:
+        print("error: %r did not come in %g s" % (a.wait, limit), file=sys.stderr)
+        return 1
+
+
+def _do_reload(b, a):
+    b.skip()
+    b.reload()
+    print("code.py starts again; what it prints: read --since %d" % b.offset)
+
+
+def _do_interrupt(b, a):
+    b.interrupt()
+    print("interrupted")
+
+
+def _do_display(b, a):
+    data = b.display(a.name)
+    with open(a.file, "wb") as f:
+        f.write(data)
+    print("wrote " + a.file)
+
+
+def _keystrokes():
+    """The keyboard, key by key and unechoed, until closed. Windows: the arrows, Home, End and
+    Delete as the escapes the REPL knows."""
+    if os.name == "nt":
+        import msvcrt
+
+        special = {"H": "\x1b[A", "P": "\x1b[B", "K": "\x1b[D", "M": "\x1b[C"}
+        special.update({"G": "\x1b[H", "O": "\x1b[F", "S": "\x1b[3~"})
+        while True:
+            try:
+                ch = msvcrt.getwch()
+            except KeyboardInterrupt:  # a console in cooked mode makes a signal of Ctrl-C
+                yield "\x03"
+                continue
+            yield special.get(msvcrt.getwch(), "") if ch in ("\x00", "\xe0") else ch
+    else:
+        import select
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            while True:
+                if select.select([fd], [], [], 0.2)[0]:
+                    data = os.read(fd, 256)
+                    if not data:
+                        return
+                    yield data.decode("utf-8", "replace")
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def terminal(b, label=None):
+    """A live terminal on b's console, as screen or tio on a serial port. It takes nothing away
+    from another reader. Ctrl-] leaves; Ctrl-C and Ctrl-D go to the board."""
+    import threading
+
+    if not sys.stdin.isatty():
+        raise ValueError("console needs a terminal (stdin is not one)")
+    b.skip()
+    stop = threading.Event()
+
+    def note(text):
+        sys.stdout.write("\r\n[%s]\r\n" % text)
+        sys.stdout.flush()
+
+    def pump():
+        away = False
+        while not stop.is_set():
+            try:
+                text = b.read(timeout=1.5)
+            except (ApiError, OSError, http.client.HTTPException) as e:
+                if not away:
+                    note(failed(e, b.url)[0] + " - trying again")
+                away = True
+                time.sleep(1)
+                continue
+            if away:
+                note("it answers again")
+            away = False
+            sys.stdout.write(text)
+            sys.stdout.flush()
+
+    note("console of %s: Ctrl-] leaves, Ctrl-C and Ctrl-D go to the board" % (label or b.url))
+    threading.Thread(target=pump, daemon=True).start()
+    warned = False
+    try:
+        for keys in _keystrokes():
+            keys, leave, _ = keys.partition("\x1d")  # Ctrl-]
+            if keys:
+                try:
+                    b.write(keys)
+                    warned = False
+                except (ApiError, OSError, http.client.HTTPException) as e:
+                    if not warned:
+                        note("not sent: " + failed(e, b.url)[0])
+                    warned = True
+            if leave:
+                break
+    finally:
+        stop.set()
+    sys.stdout.write("\r\n[console closed]\n")
+    return 0
+
+
+_INTERRUPT = ("--interrupt", dict(action="store_true", help="stop a running program for it"))
+_RECURSIVE = ("--recursive", dict(action="store_true", help="what is in its folders too"))
+_FORCE = ("--force", dict(action="store_true", help="write what a dev agent refuses"))
+
+# The command: what it does, on (Board, arguments), its line of help, its arguments.
+COMMANDS = {
+    "info": (lambda b, a: _show(b.info()), "the version, the board, its status, what it can", ()),
+    "list": (
+        _do_list,
+        "a folder's files",
+        (("folder", dict(nargs="?", default="")), _RECURSIVE, _INTERRUPT),
+    ),
+    "get": (
+        _do_get,
+        "a file, to LOCAL or printed",
+        (("file", {}), ("local", dict(nargs="?")), _INTERRUPT),
+    ),
+    "put": (
+        _do_put,
+        "a file or a folder to the drive (REMOTE: its name there, or FOLDER/)",
+        (
+            ("local", {}),
+            ("remote", dict(nargs="?")),
+            ("--reload", dict(action="store_true", help="then start code.py")),
+            _INTERRUPT,
+            _FORCE,
+        ),
+    ),
+    "rm": (_do_rm, "delete a file or a folder", (("path", {}), _RECURSIVE, _INTERRUPT)),
+    "mkdir": (_do_mkdir, "make a folder", (("folder", {}), _INTERRUPT)),
+    "exec": (
+        _do_exec,
+        "run code in the REPL (-: from stdin), nothing written to the drive",
+        (
+            ("code", {}),
+            ("--interrupt", dict(action="store_true", help="stop a running code.py first")),
+            ("--timeout", dict(type=float, default=10, help="seconds (default 10)")),
+        ),
+    ),
+    "read": (
+        _do_read,
+        "what the console says from now on",
+        (
+            ("--wait", dict(metavar="TEXT", help="until this text; exit 1 when it does not come")),
+            ("--since", dict(type=int, metavar="OFFSET", help="from this offset, not from now")),
+            ("--timeout", dict(type=float, help="seconds (default 1.5; 10 with --wait)")),
+        ),
+    ),
+    "write": (
+        lambda b, a: _show(b.write(" ".join(a.text))),
+        "type into the console",
+        (("text", dict(nargs="+")),),
+    ),
+    "interrupt": (_do_interrupt, "Ctrl-C: stop code.py", ()),
+    "reload": (_do_reload, "Ctrl-D: start code.py again", ()),
+    "display": (
+        _do_display,
+        "the display's picture as a PNG (default screen.png)",
+        (
+            ("file", dict(nargs="?", default="screen.png")),
+            ("--name", dict(help="a board file's display, not DISPLAY")),
+        ),
+    ),
+    "state": (lambda b, a: _show(b.state()), "the board's virtual parts", ()),
+    "panel": (
+        lambda b, a: _show(b.panel(*a.line)),
+        'move virtual parts: "press A", "set ENV.temperature 30"',
+        (("line", dict(nargs="+")),),
+    ),
+    "console": (lambda b, a: terminal(b), "a live terminal; Ctrl-] leaves", ()),
+}
+
+
+def command(name, argv, board=None, prog="cpapi.py"):
+    """One of COMMANDS on board, or without one at the URL or port argv begins with. The exit
+    status; with a board given, what it raises is the caller's."""
+    import argparse
+
+    do, about, arguments = COMMANDS[name]
+    ap = argparse.ArgumentParser(prog=prog + " " + name, description=about)
+    if board is None:
+        ap.add_argument("url", help="http://HOST:PORT/, a board's .../boards/ID/, or a port here")
+    for flag, options in arguments:
+        ap.add_argument(flag, **options)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return EX_USAGE if e.code else 0
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    if board is not None:
+        return do(board, a) or 0
+    url = "http://127.0.0.1:%s/" % a.url if a.url.isdigit() else a.url
+    if not url.startswith("http://"):
+        print("error: %s is not a port or an http:// URL" % url, file=sys.stderr)
+        return EX_USAGE
+    b = Board.attach(url, os.environ.get("CIRCUITPY_API_TOKEN", ""))
+    b.retry = 0
+    try:
+        return do(b, a) or 0
+    except (ApiError, CircuitPythonError, OSError, ValueError, http.client.HTTPException) as e:
+        text, status = failed(e, url)
+        print("error: " + text, file=sys.stderr)
+        return status
+
+
+def command_help(without=()):
+    """COMMANDS as lines of help."""
+    lines = []
+    for name, (_, about, arguments) in COMMANDS.items():
+        if name in without:
+            continue
+        words = [f.upper() if o.get("nargs") != "?" else "[%s]" % f.upper() for f, o in arguments]
+        words = [name] + [w for w in words if "--" not in w]
+        lines.append("  %-22s %s" % (" ".join(words), about))
+    return "\n".join(lines)
+
+
+USAGE = """usage: python cpapi.py COMMAND ...   (COMMAND --help)
+
+  run PROGRAM CODE       one run of a script; PROGRAM: the lab's program, or a URL as below
+  ab A B CODE            the same script on two programs
+  model PORT FILE        serve a chip model to a running program
+  air PORT PORT...       running programs on one Bluetooth air
+  skill install [DIR...] the agent skill, for Claude Code and Codex
+
+On a program running with --api, or a real board behind a dev agent: COMMAND URL ..., the URL
+http://HOST:PORT/, http://HOST:8100/boards/ID/ or a port on this computer, the token in
+CIRCUITPY_API_TOKEN.
+
+%s"""
+
+
+def main(argv):
+    if argv == ["--version"]:
+        print("cpapi.py, control API version %d" % API_VERSION)
+        return 0
+    if argv[:1] in (["-h"], ["--help"]):
+        print(USAGE % command_help())
+        return 0
+    on_programs = {"run": run, "ab": ab, "air": air, "model": model, "skill": skill}
+    if argv[:1] and argv[0] in on_programs:
+        return on_programs[argv[0]](argv[1:])
+    if argv[:1] and argv[0] in COMMANDS:
+        return command(argv[0], argv[1:])
+    print(USAGE % command_help(), file=sys.stderr)
+    return EX_USAGE
+
+
 if __name__ == "__main__":
-    commands = {"run": run, "ab": ab, "air": air, "model": model, "skill": skill}
-    if sys.argv[1:2] == [] or sys.argv[1] not in commands:
-        print(
-            "usage: python cpapi.py run PROGRAM CODE [options]  (run --help)\n"
-            "       python cpapi.py ab PROGRAM_A PROGRAM_B CODE [options]  (ab --help)\n"
-            "       python cpapi.py air PORT PORT...  (air --help)\n"
-            "       python cpapi.py model PORT FILE  (model --help)\n"
-            "       python cpapi.py skill install [DIR...]",
-            file=sys.stderr,
-        )
-        sys.exit(64)
-    sys.exit(commands[sys.argv[1]](sys.argv[2:]))
+    sys.exit(main(sys.argv[1:]))

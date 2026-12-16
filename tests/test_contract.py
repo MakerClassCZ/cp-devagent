@@ -8,10 +8,11 @@ On a board it writes code.py and the folder contract/ and deletes the folder at 
 has a copy of this file: it needs only cpapi.py, beside it or in ../tools.
 """
 
-import hashlib, os, sys, tempfile, time
+import hashlib, os, subprocess, sys, tempfile, time
 
 T = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [T, os.path.join(T, "..", "tools"), os.path.join(T, "..")]
+import cpapi
 from cpapi import ApiError, Board, CircuitPythonError
 
 TARGET = sys.argv[1]
@@ -32,6 +33,19 @@ def status_of(call, *args, **kw):
         return call(*args, **kw)
     except ApiError as e:
         return e.status
+
+
+def command(name, *args, url=None, stdin=None):
+    """cpapi.py NAME URL ARGS: (exit status, what it printed, what it said on stderr)."""
+    p = subprocess.run(
+        [sys.executable, os.path.abspath(cpapi.__file__), name, url or b.url] + list(args),
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=dict(os.environ, CIRCUITPY_API_TOKEN=b.token),
+    )
+    return p.returncode, p.stdout, p.stderr
 
 
 def error_of(code, **kw):
@@ -206,6 +220,76 @@ try:
         "import time\nprint('on')\ntime.sleep(60)\n", timeout=4 if LAB else 12
     )
     check("run_file that does not end", stopped == "timeout" and "on" in out, (out, stopped))
+
+    # The same from the command line
+    b.run("None", interrupt=True)
+    work = tempfile.mkdtemp()
+    here = os.path.join(work, "here.txt")
+    open(here, "w", newline="").write("one\ntwo\n")
+    r = command("info")
+    check("cpapi.py info", r[0] == 0 and '"can"' in r[1], r)
+    r = command("put", here, "contract/cli/")
+    check("cpapi.py put FILE FOLDER/", r[0] == 0 and "sha256" in r[1], r)
+    r = command("get", "contract/cli/here.txt")
+    check("cpapi.py get prints it", r[:2] == (0, "one\ntwo\n"), r)
+    r = command("get", "contract/cli/here.txt", os.path.join(work, "back.txt"))
+    back = open(os.path.join(work, "back.txt"), "rb").read() if r[0] == 0 else b""
+    check("cpapi.py get to a file", back == b"one\ntwo\n", r)
+    os.makedirs(os.path.join(work, "tree", "sub"))
+    for n in ("a.txt", "sub/b.txt"):
+        open(os.path.join(work, "tree", n), "w").write(n)
+    r = command("put", os.path.join(work, "tree"), "contract/cli/tree")
+    check("cpapi.py put of a folder", r[0] == 0, r)
+    r = command("list", "contract/cli", "--recursive")
+    check(
+        "cpapi.py list",
+        r[0] == 0
+        and [x.split()[0] for x in r[1].splitlines()]
+        == [
+            "contract/cli/" + n
+            for n in ("here.txt", "tree/", "tree/a.txt", "tree/sub/", "tree/sub/b.txt")
+        ],
+        r,
+    )
+    r = command("rm", "contract/cli")
+    check("cpapi.py rm of a full folder: 1, why", r[0] == 1 and "409" in r[2], r)
+    r = command("rm", "contract/cli", "--recursive")
+    check("cpapi.py rm --recursive", r[0] == 0, r)
+    r = command("get", "contract/cli/here.txt")
+    check("cpapi.py get of what is gone: 1, why", r[0] == 1 and "404" in r[2], r)
+    r = command("exec", "print('a')\n6 * 7")
+    check("cpapi.py exec", r[:2] == (0, "a\n42\n"), r)
+    r = command("exec", "-", stdin="for i in range(2):\n    print(i)\n")
+    check("cpapi.py exec from stdin", r[:2] == (0, "0\n1\n"), r)
+    r = command("exec", "1/0")
+    check("cpapi.py exec that raises: 1", r[0] == 1 and "ZeroDivisionError" in r[2], r)
+    open(here, "w").write(LOOP)
+    r = command("put", here, "code.py", "--reload")
+    check("cpapi.py put --reload", r[0] == 0, r)
+    r = command("read", "--since", "0", "--wait", "Hello", "--timeout", "20")
+    check("cpapi.py read --wait", r[0] == 0 and "Hello" in r[1], r)
+    r = command("read", "--wait", "never there", "--timeout", "0.5")
+    check("cpapi.py read --wait for what does not come: 1", r[0] == 1, r)
+    r = command("exec", "1")
+    check("cpapi.py exec while code.py runs: 1, why", r[0] == 1 and "409" in r[2], r)
+    r = command("interrupt")
+    check("cpapi.py interrupt", r[0] == 0, r)
+    r = command("reload")
+    check("cpapi.py reload", r[0] == 0 and seen("Hello") is True, r)
+    r = command("read", "--since", r[1].split()[-1], "--wait", "Hello")
+    check("cpapi.py read --since what reload said", r[0] == 0 and "soft reboot" in r[1], r)
+    for text, limit, want, says in (
+        ("print('fine')\n", "30", 0, "fine"),
+        ("1/0\n", "30", 3, "ZeroDivisionError"),
+        (LOOP, "2" if LAB else "8", 1, "Hello"),
+        (LOOP.replace("Hello", "~~END~~"), "30", 0, "~~END~~"),
+    ):
+        open(here, "w").write(text)
+        r = command("run", here, "--timeout", limit)
+        check("cpapi.py run: %d for %r" % (want, text[:12]), r[0] == want and says in r[1], r)
+    check("cpapi.py without its arguments: 64", command("get")[0] == 64)
+    r = command("info", url="http://127.0.0.1:9/")
+    check("cpapi.py with nothing there: 69", r[0] == 69, r)
 
     # Asked for while the last reload is still under way
     b.write_file("code.py", LOOP, reload=True)

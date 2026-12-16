@@ -1491,8 +1491,19 @@ def repack(png, scale=None):
     )
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(64, "%s: error: %s\n" % (self.prog, message))
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = Parser(description=__doc__.split("\n")[0])
+    ap.add_argument(
+        "--version",
+        action="version",
+        version="cp_mcp.py, control API version %d" % cpapi.API_VERSION,
+    )
     ap.add_argument(
         "--program",
         default=os.environ.get("CIRCUITPY_PROGRAM") or _default_program(),

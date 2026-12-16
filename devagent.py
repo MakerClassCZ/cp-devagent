@@ -2880,6 +2880,12 @@ def probe_existing(port):
         s.close()
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(64, "%s: error: %s\n" % (self.prog, message))
+
+
 def main():
     global ARGS
     try:
@@ -2889,7 +2895,9 @@ def main():
     if sys.version_info < (3, 7):
         print("devagent needs Python 3.7 or newer (this is %s)" % sys.version.split()[0])
         return 1
-    ap = argparse.ArgumentParser()
+    ap = Parser()
+    ap.add_argument("--version", action="version", version="devagent %d, control API version %d"
+                    % (AGENT_VERSION, API_VERSION))
     ap.add_argument("--port", type=int, default=8100)
     ap.add_argument("--bind", default="127.0.0.1",
                     help="address to listen on (default: this machine only; 0.0.0.0 = the "
