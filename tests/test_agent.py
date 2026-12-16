@@ -409,6 +409,48 @@ class Registry(unittest.TestCase):
                 break
         self.assertEqual(req("GET", API + "/files")[0], 200)
 
+    def test_a_drive_letter_another_board_used_to_have(self):
+        import devagent
+        with tempfile.TemporaryDirectory() as d:
+            x, y = os.path.join(d, "x"), os.path.join(d, "y")
+            for path, uid in ((x, "BBB"), (y, "AAA")):
+                os.mkdir(path)
+                with open(os.path.join(path, "boot_out.txt"), "w") as f:
+                    f.write(BOOT_OUT % uid)
+            saved = devagent.circuitpy_drives, devagent.save_config, devagent.drive_check, dict(devagent.BOARDS)
+            devagent.circuitpy_drives, devagent.save_config = lambda: [x, y], lambda: None
+            devagent.drive_check = lambda path: None
+            a, b = devagent.Board(id="a", path=x, uid="AAA"), devagent.Board(id="b", path=y, uid="BBB")
+            devagent.BOARDS.clear(); devagent.BOARDS.update(a=a, b=b)
+            try:
+                a.relink(); b.relink()
+                self.assertEqual((a.path, b.path), (y, x))
+            finally:
+                devagent.circuitpy_drives, devagent.save_config, devagent.drive_check = saved[:3]
+                devagent.BOARDS.clear(); devagent.BOARDS.update(saved[3])
+
+    def test_a_port_that_is_another_board_now_is_not_opened(self):
+        """After a restart the host numbers its ports anew: two boards may find each other's."""
+        import devagent
+        from types import SimpleNamespace as Port
+        opened = []
+        saved = devagent.comports, devagent.save_config, devagent.serial, dict(devagent.BOARDS)
+        devagent.comports = lambda: [Port(device="P1", serial_number="BBB"), Port(device="P2", serial_number="AAA")]
+        devagent.save_config = lambda: None
+        devagent.serial = Port(Serial=lambda port, *a, **k: opened.append(port) or Port(is_open=True, close=lambda: None))
+        a, b = devagent.Board(id="a", port="P1", uid="AAA"), devagent.Board(id="b", port="P2", uid="BBB")
+        devagent.BOARDS.clear(); devagent.BOARDS.update(a=a, b=b)
+        try:
+            self.assertIsNone(a.open_serial()); self.assertIn("another board", a.ser_error)
+            self.assertEqual(opened, [])
+            a.relink(); b.relink()
+            self.assertEqual((a.port, b.port), ("P2", "P1"), "each follows its own UID")
+            self.assertIsNotNone(a.open_serial()); self.assertIsNotNone(b.open_serial())
+            self.assertEqual(opened, ["P2", "P1"])
+        finally:
+            devagent.comports, devagent.save_config, devagent.serial = saved[:3]
+            devagent.BOARDS.clear(); devagent.BOARDS.update(saved[3])
+
     def test_parse_add(self):
         import devagent
         self.assertEqual(devagent.parse_add(r"jam path=O:\ port=COM4 ocd=rp2350")["ocd"], "rp2350")

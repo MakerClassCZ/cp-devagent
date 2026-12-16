@@ -29,6 +29,9 @@ send instead.
   was up, 2 safe mode, 3 an exception.
 * **`cp_mcp.py --attach URL`**, the lab's MCP server on one board, and an agent skill
   (`devagent_client.py skill install`).
+* **A port is checked before it is opened.** After a restart of the computer the saved COM number may be
+  another board's; the agent opened it and sent it what was meant for the first. Now it follows the UID,
+  also to a port or drive letter that another board on the list used to have.
 * **A board that left comes back sooner (Windows).** Looking for it under another COM number opened
   every other port, a Bluetooth one for seconds, and could end in a 500.
 * **A reload takes its time.** From a Ctrl-D to the next run the status is `starting`, and what is asked

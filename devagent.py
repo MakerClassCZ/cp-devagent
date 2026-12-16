@@ -822,7 +822,7 @@ class Board:
                 with BOARDS_LOCK:
                     others = [b for b in BOARDS.values() if b is not self]
                 if self.path and drive_uid != self.uid:            # gone, or the letter went elsewhere
-                    taken = {b.path for b in others}
+                    taken = {b.path for b in others if b.drive()}   # not one it only used to have
                     for cand in circuitpy_drives():
                         if cand != self.path and cand not in taken \
                                 and (drive_identity(cand) or {}).get("uid") == self.uid:
@@ -833,7 +833,7 @@ class Board:
                     here = port_lookup(ports, self.port)
                     here_uid = (here.serial_number or "").upper() if here else None
                     if here_uid != self.uid:                       # gone, or the name went elsewhere
-                        taken = {port_path(b.port) for b in others if b.port}
+                        taken = {port_path(b.port) for b in others if b.port and b.ser is not None}
                         for dev, p in ports.items():
                             if dev != self.port and port_path(dev) not in taken \
                                     and (p.serial_number or "").upper() == self.uid:
@@ -875,6 +875,13 @@ class Board:
             return None
         if self.ser is not None and getattr(self.ser, "is_open", False):
             return self.ser
+        # The host hands port names out anew: after a restart COM4 can be another board, and a
+        # command for this one must not land there. relink() then finds where this one went.
+        here = port_lookup({p.device: p for p in comports()}, self.port) if self.uid else None
+        if here is not None and here.serial_number and here.serial_number.upper() != self.uid:
+            self.ser_error = "%s now belongs to another board (UID %s, this one is %s)" % (
+                self.port, here.serial_number.upper(), self.uid)
+            return None
         try:
             # short timeout on purpose: the read holds the port lock, so a long one makes every
             # keystroke wait for it - that is felt directly as typing lag in the web console.
