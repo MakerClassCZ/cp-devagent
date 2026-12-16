@@ -73,7 +73,7 @@ a{color:#7fb4ff;text-decoration:none}
       <button onclick="send('\x04')">Ctrl-D</button>
       <button onclick="send('\x05')" title="paste mode">Ctrl-E</button>
       <button onclick="send('\t')">Tab</button>
-      <button onclick="api('POST','/reset?mode=soft')">Soft reboot</button>
+      <button onclick="api('POST','/reload')">Soft reboot</button>
       <button class="warn" onclick="hardReset()">Hard reset</button>
       <button onclick="TERM.clear()">Clear</button>
       <label class="note"><input type="checkbox" id="follow" checked style="vertical-align:-2px"> follow</label>
@@ -111,7 +111,7 @@ a{color:#7fb4ff;text-decoration:none}
     <h2>Board</h2>
     <div class="kv" id="info"><div><span>info</span><span class="note">loading…</span></div></div>
     <div class="row">
-      <button class="small" onclick="loadInfo(true)">Re-probe</button>
+      <button class="small" onclick="loadInfo(true)" title="memory, temperature, pins ... asked in the REPL: stops a running program">Ask the board</button>
       <button class="small" onclick="editBoard()">Edit board</button>
       <button class="small warn" onclick="removeBoard()">Forget</button>
     </div>
@@ -147,7 +147,7 @@ a{color:#7fb4ff;text-decoration:none}
     <h2>Files <span id="freeinfo" class="note"></span></h2>
     <div class="row">
       <input id="path" placeholder="subdirectory (blank = root)" style="width:210px">
-      <button onclick="listFiles()">List</button>
+      <button onclick="listFiles(true)">List</button>
       <label class="note"><input type="checkbox" id="rec" style="vertical-align:-2px"> recursive</label>
       <span style="flex:1"></span>
       <input id="newdir" placeholder="new directory" style="width:140px">
@@ -213,7 +213,7 @@ a{color:#7fb4ff;text-decoration:none}
 
 <script>
 const $ = id => document.getElementById(id);
-const UI_VERSION = 11;                              // must match AGENT_VERSION in devagent.py
+const UI_VERSION = 12;                              // must match AGENT_VERSION in devagent.py
 let BOARDS = [], CUR = null, AUTHED = false, DISCO = {serial:[],drives:[],openocd_cfgs:[]}, TOKENV = localStorage.getItem("devagent_token") || "";
 $("token").value = TOKENV;
 async function saveToken(){                       // a fresh browser starts with no token: everything
@@ -223,20 +223,25 @@ async function saveToken(){                       // a fresh browser starts with
   if(CUR){ loadInfo(); listFiles(); }
   else if(AUTHED) editBoard(true);               // nothing configured yet - the form is the next step
 }
-function q(extra, withToken){ const p = new URLSearchParams(extra || {}); if(CUR) p.set("board", CUR); if(withToken && TOKENV) p.set("token", TOKENV); return p.toString(); }
+/* A board's address: everything about it is under /boards/ID/api. */
+function url(path, extra, id){
+  const [p, had] = path.split("?"), s = new URLSearchParams(had || "");
+  for(const [k, v] of Object.entries(extra || {})) s.set(k, v);
+  const qs = s.toString();
+  return "/boards/" + encodeURIComponent(id || CUR) + "/api" + p + (qs ? "?" + qs : "");
+}
+function urlTok(path, extra){ return url(path, TOKENV ? Object.assign({token: TOKENV}, extra) : extra); }
 /* The token travels in a header (fetch below adds it); it goes into a URL only where a header is
    impossible - an <img src> and a download link - because URLs end up in history and logs. */
 const nativeFetch = window.fetch.bind(window);   // `let`, not a function declaration: that would
 let fetch = function(u, o){                       // replace window.fetch before nativeFetch is taken
   o = Object.assign({}, o || {});
-  if(TOKENV) o.headers = Object.assign({}, o.headers || {}, {"X-Token": TOKENV});
+  if(TOKENV) o.headers = Object.assign({}, o.headers || {}, {"Authorization": "Bearer " + TOKENV});
   return nativeFetch(u, o);
 };
 function human(n){ const u = ["B","KB","MB","GB"]; let i = 0;
   while(n >= 1024 && i < u.length - 1){ n /= 1024; i++; }
   return (n < 10 && i ? n.toFixed(1) : Math.round(n)) + " " + u[i]; }
-function url(path, extra){ return path + (path.includes("?") ? "&" : "?") + q(extra); }
-function urlTok(path, extra){ return path + (path.includes("?") ? "&" : "?") + q(extra, true); }
 async function api(method, path, body){
   let j;
   try{
@@ -255,7 +260,7 @@ async function flush(){
   if(SENDING || !OUTQ) return;
   SENDING = true;
   const chunk = OUTQ; OUTQ = "";
-  try { await fetch(url("/serial/write"), {method:"POST", body: chunk}); }
+  try { await fetch(url("/console"), {method:"POST", body: chunk}); }
   catch(e) { OUTQ = chunk + OUTQ; }        // put it back, try again on the next key
   finally { SENDING = false; if(OUTQ) flush(); }
 }
@@ -367,10 +372,24 @@ TERM.el.addEventListener("blur", ()=> $("termstate").textContent = "· click to 
    a handful per host, and the video stream wants one too). --- */
 const PUMPS = new Set(), ABORT = {};
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-function burl(id, path, extra){
-  const p = new URLSearchParams(extra || {});
-  p.set("board", id);
-  return path + "?" + p.toString();
+/* Where each board's console was read to. An offset counts through one run of the agent (`boot`):
+   after a restart the agent reads on from the new start. Reading takes nothing away, so two
+   panels and a script all see the whole console. */
+const AT = {};
+const ENC = new TextEncoder(), DEC = new TextDecoder();
+function visible(r){                          // without what an exec typed and its marks
+  let s = r.data;
+  if((r.quiet || []).length){
+    const bytes = ENC.encode(s), keep = []; let at = 0;
+    for(const [from, to] of r.quiet){
+      const a = Math.max(0, from - r.start), b = to === null ? bytes.length : Math.max(0, to - r.start);
+      if(a > at) keep.push(bytes.slice(at, a));
+      at = Math.max(at, Math.min(b, bytes.length));
+    }
+    keep.push(bytes.slice(at));
+    s = keep.map(x => DEC.decode(x)).join("");
+  }
+  return s.replace(/\x1eD\r\n/g, "").replace(/\x1e[SVED]/g, "");
 }
 function pumpAll(){
   for(const b of BOARDS) if(!PUMPS.has(b.id)){ PUMPS.add(b.id); pumpBoard(b.id); }
@@ -382,9 +401,11 @@ async function pumpBoard(id){
     const live = (id === CUR);
     const ac = new AbortController(); ABORT[id] = ac;
     try{
-      const r = await fetch(burl(id, "/serial/read", {ms: live ? 15000 : 0}), {signal: ac.signal});
+      const r = await fetch(url("/console", Object.assign({timeout_ms: live ? 15000 : 0}, AT[id] || {since: 0}), id),
+                            {signal: ac.signal});
       if(r.ok){
-        const t = await r.text();
+        const j = await r.json(), t = visible(j);
+        AT[id] = {since: j.next, boot: j.boot};
         if(t) TERM.write(t, id);
         if(lastErr){ TERM.write("\x1b[90m(console back)\x1b[0m\r\n", id); lastErr = null; }
         wait = 700;
@@ -480,8 +501,8 @@ async function refresh(){
            "openocd " + (b.openocd ? "up :" + b.ocd_ports.tcl : (b.ocd || "none")));
       pill($("p-boot"), b.in_bootloader ? "off" : "on", b.in_bootloader ? "IN BOOTLOADER" : "running");
       $("freeinfo").textContent = "";
-      if(b.drive){ const f = await (await fetch(url("/free"))).json();
-        if(f.free !== undefined) $("freeinfo").textContent = "· " + human(f.free) + " free"; }
+      if(b.drive){ const f = await (await fetch(url("/info"))).json();
+        if(f.drive_free) $("freeinfo").textContent = "· " + human(f.drive_free) + " free"; }
       const vb = $("videobox");
       vb.style.display = b.video ? "" : "none";
       $("vidnote").textContent = b.video
@@ -504,37 +525,57 @@ function setInfo(rows, dim){                    // [[key, value], ...] into the 
     d.append(a, c); box.appendChild(d);
   }
 }
+async function exec(code){                       // in the REPL; a running program is stopped for it
+  try{ return await (await fetch(url("/exec"), {method:"POST",
+                     body: JSON.stringify({code, interrupt: true, timeout_ms: 15000})})).json(); }
+  catch(e){ return {error: "agent unreachable"}; }
+}
+let SNIPPETS = [];
 async function loadSnippets(){
   let list;
   try{ list = await (await fetch("/snippets")).json(); }catch(e){ list = {error: "agent unreachable"}; }
+  SNIPPETS = Array.isArray(list) ? list : [];
   const box = $("snips"); box.textContent = "";
   if(!Array.isArray(list)){ const n = document.createElement("span"); n.className = "note"; n.textContent = list.error || "unavailable"; box.appendChild(n); return; }
   for(const s of list){
     const btn = document.createElement("button");
     btn.className = "small"; btn.textContent = s.label;
     btn.onclick = async () => {
-      TERM.write("\r\n\x1b[36m— " + s.label + " —\x1b[0m\r\n");
-      const j = await api("POST", "/snippet?" + new URLSearchParams({id: s.id}));
-      if(j.output) TERM.write(j.output.replace(/\n/g, "\r\n") + "\r\n");
-      if(j.note) TERM.write("\x1b[33m" + j.note + "\x1b[0m\r\n");
-      else if(!j.error && !(j.output || "").trim()) TERM.write("\x1b[33m(no output)\x1b[0m\r\n");
+      TERM.write("\r\n\x1b[36m— " + s.label + " —\x1b[0m\r\n");     // what it prints comes as console output
+      const j = await exec(s.code);
+      if(j.ok === undefined || j.error === "timeout") TERM.write("\x1b[31m" + j.error + "\x1b[0m\r\n");
+      else if(j.ok && !j.output.trim() && !j.value) TERM.write("\x1b[33m(no output)\x1b[0m\r\n");
     };
     box.appendChild(btn);
   }
 }
-async function loadInfo(refreshIt){
+async function loadInfo(ask){                    // ask: also what only the running board knows
   if(!CUR) return;
-  setInfo([["info", "probing…"]], true);
+  const id = CUR;
   let j;
-  try{ j = await (await fetch(url("/info", refreshIt ? {refresh:1} : {}))).json(); }
+  try{ j = await (await fetch(url("/info"))).json(); }
   catch(e){ j = {error: "agent unreachable"}; }
+  if(id !== CUR) return;
   if(j.error){ setInfo([["info", j.error]], true); return; }
-  const rows = Object.entries(j).filter(([k]) => k !== "raw_tail" && k !== "probed_at");
-  if(rows.length) setInfo(rows); else setInfo([["info", "nothing returned"]], true);
+  const rows = [["version", j.version || "not known yet"], ["board", j.machine || j.board || "not known yet"],
+                ["program", j.status || "not known yet"]];
+  if(j.uid) rows.push(["uid", j.uid]);
+  setInfo(rows);
+  const probe = SNIPPETS.find(s => s.id === "info");
+  if(!ask || !probe) return;
+  const e = await exec(probe.code);
+  if(id !== CUR) return;
+  if(!e.ok) rows.push(["REPL", e.error]);
+  else for(const line of e.output.split(/\r?\n/)){
+    const m = /^(\w+)\s+(.*)$/.exec(line);
+    if(m && !["impl", "board", "uid", "boot_out"].includes(m[1])) rows.push([m[1], m[2]]);
+  }
+  rows[2][1] = "REPL";
+  setInfo(rows);
 }
 async function hardReset(){
   if(!confirm("Hard reset the board?")) return;
-  await api("POST", "/reset?mode=hard");
+  await api("POST", "/reset");
 }
 
 /* --- the split between console and side column is the user's to set --- */
@@ -575,7 +616,7 @@ function toggleVideo(){
   v.style.display = ""; v.src = videoUrl(); $("vidbtn").textContent = "Stop"; fit();
 }
 function restartVideo(){ if(VIDON){ stopVideo(); toggleVideo(); } }
-function snapshot(){ window.open(urlTok("/snapshot", {w: $("vidw").value, t: Date.now()}), "_blank"); }
+function snapshot(){ window.open(urlTok("/display", {w: $("vidw").value, t: Date.now()}), "_blank"); }
              // a snapshot joins the running stream now, so it works while the panel is live
 
 /* --- add / edit board --- */
@@ -673,23 +714,28 @@ async function removeBoard(){
 }
 
 /* --- files --- */
-async function listFiles(){
+/* A board with no USB drive has its files through the REPL, which stops a running program: only
+   what the user clicks does that (interrupt), not a change of tab. */
+async function listFiles(clicked){
   if(!CUR) return;
   let rows;
-  try{ rows = await (await fetch(url("/list", {dir:$("path").value.trim(), recursive:$("rec").checked?1:0}))).json(); }
+  const at = {path: $("path").value.trim(), recursive: $("rec").checked ? 1 : 0};
+  if(clicked) at.interrupt = 1;
+  try{ rows = await (await fetch(url("/files", at))).json(); }
   catch(e){ rows = {error: "agent unreachable"}; }
   const t = $("files"); t.textContent = "";
   const cell = (tr, cls) => { const td = document.createElement("td"); if(cls) td.className = cls; tr.appendChild(td); return td; };
-  if(!Array.isArray(rows)){ cell(t.insertRow(), "note").textContent = rows.error || "no listing"; return; }
-  const base = $("path").value.trim();
+  if(!Array.isArray(rows)){ cell(t.insertRow(), "note").textContent = rows.error === "program running"
+      ? "a program is running and this board has its files through the REPL — List stops it" : rows.error || "no listing"; return; }
+  const base = at.path.replace(/^\/+|\/+$/g, "");
   for(const e of rows){
-    const full = (base ? base.replace(/\/$/,"") + "/" : "") + e.name;
+    const full = e.path, shown = base ? full.slice(base.length + 1) : full;
     const tr = document.createElement("tr"), name = cell(tr), a = document.createElement("a");
     if(e.dir){
-      name.append("📁 "); a.href = "#"; a.textContent = e.name + "/";
-      a.addEventListener("click", ev => { ev.preventDefault(); $("path").value = full; listFiles(); });
+      name.append("📁 "); a.href = "#"; a.textContent = shown + "/";
+      a.addEventListener("click", ev => { ev.preventDefault(); $("path").value = full; listFiles(true); });
     }else{
-      a.href = urlTok("/file", {name: full}); a.download = e.name; a.textContent = e.name;
+      a.href = urlTok("/file", {path: full, interrupt: 1}); a.download = full.split("/").pop(); a.textContent = shown;
     }
     name.appendChild(a);
     cell(tr, "sz").textContent = e.dir ? "" : e.size;
@@ -701,29 +747,29 @@ async function listFiles(){
   }
 }
 async function rmFile(n){ if(!confirm("Delete " + n + "?")) return;
-  await fetch(url("/file", {name:n}), {method:"DELETE"}); listFiles(); }
+  await fetch(url("/file", {path:n, interrupt:1}), {method:"DELETE"}); listFiles(true); }
 async function rmdir(n){ if(!confirm("Remove " + n + " and everything in it?")) return;
-  await fetch(url("/dir", {name:n, recursive:1}), {method:"DELETE"}); listFiles(); }
+  await fetch(url("/file", {path:n, recursive:1, interrupt:1}), {method:"DELETE"}); listFiles(true); }
 async function mkdir(){ const d = $("newdir").value.trim(); if(!d) return;
   const base = $("path").value.trim();
-  await fetch(url("/mkdir", {name: base ? base.replace(/\/$/,"") + "/" + d : d}), {method:"POST", body:""});
-  $("newdir").value = ""; listFiles(); }
+  await fetch(url("/dir", {path: base ? base.replace(/\/$/,"") + "/" + d : d, interrupt:1}), {method:"POST", body:""});
+  $("newdir").value = ""; listFiles(true); }
 async function putFile(){
   const f = $("up").files[0]; if(!f) return alert("pick a file first");
   const base = $("path").value.trim(), name = ($("upname").value.trim() || f.name);
   const full = base ? base.replace(/\/$/,"") + "/" + name : name;
   let j;
-  try{ j = await (await fetch(url("/file", {name: full}), {method:"PUT", body: await f.arrayBuffer()})).json(); }
+  try{ j = await (await fetch(url("/file", {path: full, interrupt: 1}), {method:"PUT", body: await f.arrayBuffer()})).json(); }
   catch(e){ j = {error: "agent unreachable"}; }
   if(j.error) alert(j.error);                                  // e.g. the bootloader-loop guard
   else if(j.matches_sent === false) alert("WRITE MISMATCH — the bytes on the board differ!");
-  listFiles();
+  listFiles(true);
 }
 
 /* --- board actions --- */
 async function enterBootloader(){
   if(!confirm("Put the board into the bootloader?\n\nIts drive and serial port disappear until it is flashed or reset.")) return;
-  const j = await api("POST", "/bootloader/enter?method=repl&timeout=25");
+  const j = await api("POST", "/bootloader/enter?method=repl&timeout_ms=25000");
   alert(j.volume ? ("bootloader volume: " + j.volume) : ("no volume appeared: " + (j.error || "?")));
 }
 async function upload(path, inputId){

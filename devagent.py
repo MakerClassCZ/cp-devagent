@@ -13,8 +13,12 @@ own ports, so several boards are served at once and the panel just switches tabs
 
 Needs `pyserial` for the console half. `cpfs.py` from MakerClassCZ/circuitpython-filesystem is
 optional and enables file access over the REPL for boards with no USB drive at all. `ffmpeg` is
-optional too: give a board a capture device and /snapshot returns what its HDMI output is showing,
+optional too: give a board a capture device and its display returns what its HDMI output is showing,
 which is how a script (or an agent) can SEE the board instead of inferring from serial text.
+
+The API of one board is the control API of CP Desktop Lab (MakerClassCZ/cp-desktop-lab,
+docs/automation.md): the same addresses, answers and Python client (cpapi.py), so a script or an
+MCP server written for the lab drives a real board.
 
 Design notes (learned the hard way, keep them):
   * Nothing is cached. A drive is re-checked and a port re-opened per request, because a board
@@ -28,37 +32,35 @@ Design notes (learned the hard way, keep them):
   * A UF2 copy "fails" on success: the board reboots mid-write and the volume vanishes.
   * Bootloader entry NEVER goes through a file. See autorun_guard.
 
-Endpoints (all take ?board=<id>; with one board configured it is optional)
+Endpoints of the agent
     GET    /                            the web panel
     GET    /health /version /discover   status · agent version · serial ports + drives on this host
     GET    /boards                      configured boards        POST /boards   add or update (JSON)
-    GET    /note                        what someone says they are doing on the board, and since when
-    POST   /note (body = text)          leave one              DELETE /note   take it away
     DELETE /boards?id=                  forget a board
-    GET    /list /file /free            files (drive or REPL backend)
-    PUT    /file?name= [&force=1]       write (parents auto-created; guard on auto-run files)
-    DELETE /file?name= · /dir?name=     delete file · directory (&recursive=1)
-    POST   /mkdir?name=                 create directory
-    GET    /serial/read?ms=             console output      POST /serial/write · /serial/reboot
-    GET    /serial/tail?from=&ms=       console output by CURSOR (nothing is consumed - a script
-                                        and the panel can both read the whole stream)
-    POST   /run?name=&ms=               upload + reboot + capture, until the program ends
-                                        (or prints ~~END~~ - the LLM-Recipes runner sentinel)
-    GET    /info[?refresh=1]            board identity, probed once and cached
-    GET    /snippets                    POST /snippet?id=      canned REPL scripts
-    POST   /repl?ms=                    body is code; pasted into the REPL, nothing written
-    POST   /reset?mode=soft|hard        soft reboot, or a real reset (over the probe when up)
-    GET    /video?w=&fps= · /snapshot?w=  HDMI capture: live MJPEG · one JPEG
-    GET    /bootloader/status           POST /bootloader/enter?method=repl|touch|auto
-    POST   /uf2?enter=&wait=            body is a .uf2
-    GET    /ocd/status                  POST /ocd/start · /ocd/stop · /ocd/cmd · /ocd/flash
+    GET    /snippets                    canned REPL scripts, with their code
     POST   /shutdown                    clean exit
+
+Endpoints of a board, under /boards/<id> (without it when one board is configured)
+    GET    /api/info                    identity, drive, status, and `can`: what this board answers
+    GET    /api/console?since=&wait=&timeout_ms=   what it prints, by offset; nothing is consumed
+    POST   /api/console                 type into it
+    POST   /api/exec                    {"code", "timeout_ms", "interrupt"}: run in the REPL
+    POST   /api/interrupt /api/reload   Ctrl-C · code.py from the start
+    GET    /api/files?path=&recursive=  a folder of the drive
+    GET    /api/file?path=              PUT (verified; &reload=1 starts it) · DELETE (&recursive=1)
+    POST   /api/dir?path=               make a folder
+    GET    /api/display                 the HDMI capture as a PNG
+  and what the lab has no use for:
+    POST   /api/reset                   a real reset (over the probe when one is up)
+    GET    /api/video?w=&fps=           the capture as live MJPEG
+    GET    /api/note                    who is working on the board; POST (text) · DELETE
+    GET    /api/bootloader              POST /api/bootloader/enter?method=repl|touch|auto
+    POST   /api/uf2?enter=&wait=        body is a .uf2
+    GET    /api/ocd                     POST /api/ocd/start · /stop · /cmd · /flash
 """
 import argparse
-import ast
 import atexit
 import collections
-import contextlib
 import errno
 import glob
 import hashlib
@@ -68,6 +70,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -77,13 +80,13 @@ import sys
 import tempfile
 import threading
 import time
-from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-AGENT_VERSION = 11
-LOG_KEEP = 512 * 1024              # chars of console history kept for /serial/tail
-BUF_KEEP = 256 * 1024              # chars of unread console output kept for /serial/read
+AGENT_VERSION = 12
+API_VERSION = 1                    # of the lab's control API (its CONTROL_API_VERSION)
+CONSOLE_KEEP = 1 << 20             # bytes of console history kept for /api/console
+BOOT = secrets.token_hex(8)        # this run of the agent: the console's offsets count through it
 RELINK_EVERY = 2.0                 # s between looks for a board's port/drive under a new name
 STARTED = time.time()
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -104,46 +107,197 @@ try:
 except ImportError:
     cpfs = None
 
-REPL_MARK = "--devagent--"                            # separates paste-mode echo from real output
+PRESS_ANY_KEY = b"Press any key to enter the REPL"   # what a finished/interrupted code.py shows
+PROMPT = b"\n>>> "                                   # on a line of its own: an echo has no newline
+START, VALUE, ERROR, DONE = b"\x1eS", b"\x1eV", b"\x1eE", b"\x1eD"
+
+# Pasted into the REPL once a VM; each exec is then a short call. A board with a display draws
+# every character it echoes, so the code of a helper sent each time cost seconds on an RP2040.
+# The marks around the output are the lab's (host/control_api.c), and so is what it returns.
+RUNNER = """def __api(c):
+    print('\\x1eS')
+    try:
+        h, n, t = c.rstrip().rpartition('\\n')
+        try:
+            h, v = None, compile(c, '<api>', 'eval')
+        except SyntaxError:
+            try:
+                if not n or t[:1] in ' \\t':
+                    raise SyntaxError
+                h, v = compile(h, '<api>', 'exec'), compile(t, '<api>', 'eval')
+            except SyntaxError:
+                h, v = compile(c, '<api>', 'exec'), None
+        if h is not None:
+            exec(h, globals())
+        if v is not None:
+            v = eval(v, globals())
+            if v is not None:
+                print('\\x1eV' + repr(v))
+    except BaseException as e:
+        print('\\x1eE', end='')
+        import traceback
+        traceback.print_exception(e)
+    print('\\x1eD')
+"""
 
 
-def repl_done(text):
-    """True once the board PRINTED the marker (on a line of its own - the paste-mode echo of
-    print("...") carries the same word) and is back at its prompt: the script has run."""
-    at = max(text.rfind(REPL_MARK + "\r"), text.rfind(REPL_MARK + "\n"))
-    return at >= 0 and text[at:].rstrip().endswith(">>>")
+def py_literal(s):
+    """s as an ASCII Python literal with no control characters: one line of paste mode."""
+    out = []
+    for c in s:
+        o = ord(c)
+        out.append("\\" + c if c in "\\'" else "\\x%02x" % o if o < 0x20 or o == 0x7F
+                   else c if o < 0x80 else "\\u%04x" % o if o < 0x10000 else "\\U%08x" % o)
+    return "'" + "".join(out) + "'"
 
 
-def code_done(text):
-    """True once CircuitPython says the program in code.py finished."""
-    return "Code done running." in text
+def whole_utf8(data):
+    """How much of data to hand out so that it does not end inside a character."""
+    for k in range(1, min(3, len(data)) + 1):
+        c = data[-k]
+        if c & 0xC0 != 0x80:
+            need = 2 if c >> 5 == 6 else 3 if c >> 4 == 14 else 4 if c >> 3 == 30 else 1
+            return len(data) - k if need > k else len(data)
+    return len(data)
 
 
-END_MARK = "~~END~~"    # Adafruit LLM-Recipes convention: a script prints it as its last line
-_END_LINE = re.compile(r"(?:^|[\r\n])[ \t]*~~END~~[ \t]*[\r\n]")
+class Refused(Exception):
+    """Not now, or not on this board: status and the reason."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
 
 
-def end_marked(text):
-    """True once the board printed ~~END~~ on a line of its own (a complete one, as the
-    LLM-Recipes runner takes it) - the script says it is finished, whatever it does next."""
-    return _END_LINE.search(text) is not None
+class Stream:
+    """What a board prints, as bytes with offsets that only grow. Every reader keeps its own
+    offset, so the panel, a script and an exec all see the whole of it. The terminal title
+    CircuitPython writes says what it runs: `status` is "code.py", "REPL", "Done" ..., None
+    when that is not known (the agent came after the last title, or a program cleared it), and
+    "starting" from a Ctrl-D to the next run: a board with Wi-Fi takes seconds over that, and
+    says "Done" first."""
+    SAID = re.compile(rb"\x1b\]0;(.*?)(?:\x1b\\|\x07)|(?<=[\n\\])soft reboot\r\n", re.S)
+
+    def __init__(self):
+        self.data, self.base = bytearray(), 0
+        self.grew = threading.Condition()
+        self.status = self.version = None
+        self.seen = 0                        # titles are parsed up to here
+        self.helper = False                  # __api is defined in the REPL's VM
+        self.restart = None                  # "asked": a Ctrl-D went out; "reboot": the board said so
+        self.quiet = []                      # [from, to]: an exec's own traffic, for the panel to skip
+
+    @property
+    def end(self):
+        return self.base + len(self.data)
+
+    def feed(self, chunk):
+        with self.grew:
+            self.data += chunk
+            if len(self.data) > CONSOLE_KEEP:
+                drop = len(self.data) - CONSOLE_KEEP
+                del self.data[:drop]
+                self.base += drop
+                self.quiet = [x for x in self.quiet if x[1] is None or x[1] > self.base]
+            for m in self.SAID.finditer(self.data, max(0, self.seen - self.base)):
+                self.seen = self.base + m.end()
+                if m.group(1) is not None:
+                    self._title(m.group(1).decode("utf-8", "replace"))
+                elif self.status is not None and not self.running():   # else the program printed it
+                    self.status, self.restart, self.helper = "starting", "reboot", False
+            self.grew.notify_all()
+
+    def restarting(self):
+        """A Ctrl-D is on its way: what the titles say until the reboot is about the old run."""
+        with self.grew:
+            if self.status is not None:
+                self.status, self.restart = "starting", "asked"
+            self.helper = False
+
+    def started(self, ms):
+        """Waits for a restart under way to reach the next run."""
+        deadline = time.time() + ms / 1000.0
+        with self.grew:
+            while self.status == "starting" and time.time() < deadline:
+                self.grew.wait(0.25)
+            if self.status == "starting":
+                self.status = self.restart = None
+
+    def _title(self, title):
+        if self.restart == "asked" and title:
+            return
+        self.restart = None
+        title = title.lstrip("\U0001f40d ")
+        fields = title.split(" | ")
+        if len(fields) > 1:
+            self.status, self.version = fields[-2], fields[-1]
+        elif title:                          # single spaces (adafruit/circuitpython#11717)
+            head, _, self.version = title.rpartition(" ")
+            self.status = re.sub(r"^([0-9.:]+ )?(BLE:\S+ )?", "", head) or None
+        else:
+            self.status = None               # supervisor.status_bar.console = False clears it
+        if self.status != "REPL":
+            self.helper = False              # another VM
+
+    def forget(self):
+        """The board went through something the console did not show."""
+        self.status, self.restart, self.helper = None, None, False
+
+    def running(self):
+        s = self.status
+        return bool(s) and s.endswith(".py") and "@" not in s
+
+    def find(self, since, texts, ms, gone=None):
+        """The first of texts to appear after since, within ms: (offset, text), else None."""
+        deadline = time.time() + ms / 1000.0
+        with self.grew:
+            while True:
+                at = max(0, since - self.base)
+                hits = [(self.data.find(x, at), x) for x in texts]
+                hits = [(self.base + i, x) for i, x in hits if i >= 0]
+                if hits:
+                    return min(hits)
+                left = deadline - time.time()
+                if left <= 0 or (gone and gone()):
+                    return None
+                self.grew.wait(min(0.25, left))
+
+    def wait(self, since, text, ms):
+        return self.find(since, [text], ms) is not None
+
+    def read(self, since, wait=None, timeout_ms=0, most=CONSOLE_KEEP, gone=None):
+        """GET /api/console: what came since an offset; with wait, up to that text."""
+        with self.grew:
+            since = self.base if since > self.end else since
+        if wait:
+            hit = self.find(since, [wait], timeout_ms, gone)
+        else:
+            hit, deadline, waited = None, time.time() + timeout_ms / 1000.0, False
+            with self.grew:
+                while self.end <= since and not (gone and gone()):
+                    left = deadline - time.time()
+                    if left <= 0:
+                        break
+                    waited = True
+                    self.grew.wait(min(0.25, left))
+            if waited and self.end > since:
+                time.sleep(0.015)            # the rest of the burst, not a reply a character
+        with self.grew:
+            at = max(since, self.base)
+            got = bytes(self.data[at - self.base:at - self.base + most])
+            got = got[:whole_utf8(got)]
+            end = at + len(got)
+            after = hit[0] + len(wait) if hit else end
+            return {"boot": BOOT, "start": at, "end": end, "next": min(after, end),
+                    "lost": since < self.base, "matched": hit is not None and after <= end,
+                    "data": got.decode("utf-8", "replace"),
+                    "quiet": [list(x) for x in self.quiet if x[1] is None or x[1] > at]}
+
+    def since(self, at):
+        with self.grew:
+            return bytes(self.data[max(0, at - self.base):])
 
 
-def run_stopped(text):
-    """Why a captured run is over: the sentinel, CircuitPython's own last word, or neither."""
-    if end_marked(text):
-        return END_MARK
-    if code_done(text):
-        return "Code done running."
-    return "timeout"
-
-
-PRESS_ANY_KEY = "Press any key to enter the REPL"    # what a finished/interrupted code.py shows
-
-
-def at_prompt(text):
-    """True when the board's last words are the REPL prompt."""
-    return text.rstrip().endswith(">>>")
 _FFMPEG_OK = None                                    # ffmpeg present? probed once
 # What OpenOCD needs for a board family: its interface and target config, the speed to ask
 # for, and which OpenOCD build knows the target. "arm" is --openocd (for the RP2 chips, the
@@ -312,7 +466,7 @@ try:
     disp = supervisor.runtime.display
     d["display"] = "%dx%d" % (disp.width, disp.height) if disp else None
 except Exception: pass
-print("DEVAGENT_INFO " + repr(d))
+for k in d: print("%-11s %s" % (k, d[k]))
 """),
     "i2c": ("I2C scan", r"""
 import board, busio, time
@@ -412,6 +566,19 @@ def qint(q, key, default, lo=0, hi=None):
     return v
 
 
+def qclamp(q, key, default, lo, hi=None):
+    """An integer ?key= brought into [lo, hi], as the lab does: a client may ask for any wait."""
+    v = qint(q, key, default, -(1 << 62))
+    return max(lo, v if hi is None else min(hi, v))
+
+
+def qpath(q):
+    path = (q.get("path") or [""])[0]
+    if not path:
+        raise BadRequest("?path= is needed")
+    return path
+
+
 def qaddr(q, key, default):
     """?key= as a flash address: 0x10000 and 65536 both work."""
     raw = (q.get(key) or [None])[0]
@@ -423,19 +590,6 @@ def qaddr(q, key, default):
         raise BadRequest("?%s must be an address, e.g. 0x10000" % key)
     if not 0 <= v < (1 << 32):
         raise BadRequest("?%s is out of range" % key)
-    return v
-
-
-def qfloat(q, key, default, lo=0.0, hi=None):
-    raw = (q.get(key) or [None])[0]
-    if raw is None or raw == "":
-        return default
-    try:
-        v = float(raw)
-    except ValueError:
-        raise BadRequest("?%s must be a number, not %r" % (key, raw))
-    if v < lo or (hi is not None and v > hi) or v != v:
-        raise BadRequest("?%s must be %g..%s" % (key, lo, "" if hi is None else hi))
     return v
 
 
@@ -455,6 +609,19 @@ class OcdError(RuntimeError):
 
 class ConsoleError(RuntimeError):
     """The board's REPL cannot be reached: no port, port busy, or the write failed."""
+
+
+NOT_EMPTY = "%s is not empty (recursive=1 deletes it with what is in it)"
+
+
+def clean_path(name, need=False):
+    """A path on the drive, from its root: one separator, no "..", nothing at its ends."""
+    parts = [p for p in (name or "").replace("\\", "/").split("/") if p not in ("", ".")]
+    if ".." in parts:
+        raise BadRequest("the path leads out of the drive")
+    if need and not parts:
+        raise BadRequest("?path= is needed")
+    return "/".join(parts)
 
 
 class DriveMissing(Exception):
@@ -538,22 +705,12 @@ class Board:
         self.port_present = None                     # last relink() verdict: None = not checked yet
         self._relink_at = 0.0
         self._relink_lock = threading.Lock()
-        self.buf = deque()                           # unread console output (drain); BUF_KEEP chars
-        self.buf_len = 0
-        self.buf_lock = threading.Lock()
-        self.log = []                                # everything said, for cursor reads (tail)
-        self.log_len = 0                             # chars in log
-        self.log_base = 0                            # absolute offset of log[0]
-        self.taps = []                               # extra readers; see tap()
-        self.exclusive = 0                           # >0: a script owns the stream, console pauses
-        self.wake = threading.Condition(self.buf_lock)   # "new console output"; shares the buffer
-                                                     # lock so a check-then-wait cannot miss a wake-up
+        self.stream = Stream()
         self.repl_lock = threading.RLock()
         self.ser = None
         self.ser_error = None                  # why the last open failed (serial_open_error)
         self.ser_lock = threading.RLock()
         self.ocd_proc = None
-        self.info = None                             # cached board identity (see get_info)
         self._reader = None
         # NB: the reader is NOT started here. __init__ runs while `BOARDS[id] = Board(...)` is
         # still evaluating, so the board is not registered yet and the thread would see itself
@@ -676,9 +833,9 @@ class Board:
                     here = port_lookup(ports, self.port)
                     here_uid = (here.serial_number or "").upper() if here else None
                     if here_uid != self.uid:                       # gone, or the name went elsewhere
-                        taken = {os.path.realpath(b.port) for b in others if b.port}
+                        taken = {port_path(b.port) for b in others if b.port}
                         for dev, p in ports.items():
-                            if dev != self.port and os.path.realpath(dev) not in taken \
+                            if dev != self.port and port_path(dev) not in taken \
                                     and (p.serial_number or "").upper() == self.uid:
                                 dev = stable_port_name(dev)
                                 moved.append("serial %s -> %s" % (self.port, dev))
@@ -705,9 +862,8 @@ class Board:
             self._relink_lock.release()
 
     def note(self, msg):
-        """A grey line from the agent in the console history (not into taps: a scripted run
-        must not find it in its own output)."""
-        self._ingest("\x1b[90m[devagent] %s\x1b[0m\r\n" % msg, to_taps=False)
+        """A grey line from the agent in the console history."""
+        self.stream.feed(("\x1b[90m[devagent] %s\x1b[0m\r\n" % msg).encode("utf-8", "replace"))
 
     # ---- serial ----
     def serial_ok(self):
@@ -768,7 +924,7 @@ class Board:
                     self.close_serial()          # close it: dropping the reference alone can
                                                  # leave the handle open and the port unopenable
         if data:
-            self._ingest(data.decode("utf-8", "replace"))
+            self.stream.feed(data)
         elif s is None:
             self.relink()                        # the port may be back under another name
             time.sleep(0.5)                      # no port: don't spin on a failing open()
@@ -777,130 +933,6 @@ class Board:
 
     def reader_alive(self):
         return self._reader is not None and self._reader.is_alive()
-
-    def _ingest(self, text, to_taps=True):
-        with self.buf_lock:
-            if not self.exclusive:                   # a script's own echo is noise in the console
-                self.buf.append(text)
-                self.buf_len += len(text)
-                while self.buf_len > BUF_KEEP and len(self.buf) > 1:
-                    self.buf_len -= len(self.buf.popleft())
-            if to_taps:
-                for t in self.taps:                  # every listener gets its own copy
-                    t.append(text)
-            self.log.append(text)                    # the cursor log keeps it either way
-            self.log_len += len(text)
-            while self.log_len > LOG_KEEP and len(self.log) > 1:
-                old = self.log.pop(0)
-                self.log_len -= len(old)
-                self.log_base += len(old)
-            self.wake.notify_all()                   # a waiting console read returns at once
-
-    @contextlib.contextmanager
-    def tap(self, exclusive=False):
-        """A private copy of everything the board says from here on.
-
-        The console poll and a scripted REPL run are two consumers of one stream, and drain()
-        empties it - so whoever asked first won and the other got nothing. That is why pressing
-        'I2C scan' printed only its own header: the panel's 500 ms poll had already taken the
-        answer. A tap leaves the console buffer alone, so both see the whole thing."""
-        sink = []
-        with self.buf_lock:
-            self.taps.append(sink)
-            if exclusive:
-                self.exclusive += 1
-        try:
-            yield sink
-        finally:
-            with self.buf_lock:
-                if sink in self.taps:
-                    self.taps.remove(sink)
-                if exclusive:
-                    self.exclusive = max(0, self.exclusive - 1)
-
-    def wait_console(self, sink, ms, done):
-        """Wait up to `ms` for `done(text)` to hold on what the tap has gathered. True if it did."""
-        deadline, seen = time.time() + ms / 1000.0, -1
-        while True:
-            with self.wake:
-                if len(sink) > seen:
-                    seen = len(sink)
-                    if done("".join(sink)):
-                        return True
-                left = deadline - time.time()
-                if left <= 0:
-                    return False
-                self.wake.wait(min(0.25, left))
-
-    def collect(self, sink, ms, done=None):
-        """Read a tap for `ms`; return earlier only when `done(text)` says the run is over.
-        (It used to stop after 0.4 s of silence, which cut off `print; sleep(1); print` after
-        the first line and handed a slow script's output to whoever asked next.)"""
-        self.wait_console(sink, ms, done or (lambda text: False))
-        with self.buf_lock:
-            return "".join(sink)
-
-    def _take_locked(self):
-        got = "".join(self.buf)
-        self.buf.clear()
-        self.buf_len = 0
-        return got
-
-    def take(self):
-        with self.buf_lock:
-            return self._take_locked()
-
-    def tail(self, frm, ms, stop=None):
-        """Console output from absolute offset `frm` on, without consuming anything: the reply
-        carries `next`, the offset to ask for next time. Long-polls up to `ms` for new output.
-        frm=-1 = start at the current end (a cursor for "from now on"). Exists because
-        /serial/read (drain) is one shared stream - a test runner polling it while the panel
-        was open got a tenth of what the board printed, whoever asked first took the burst.
-        `stop()` is asked every quarter second; True ends the wait early (the client left)."""
-        with self.buf_lock:
-            end = self.log_base + self.log_len
-        if frm < 0:
-            return {"next": end, "text": ""}
-        deadline = time.time() + ms / 1000.0
-        while True:
-            with self.wake:
-                end = self.log_base + self.log_len
-                if end > frm:
-                    start = max(frm, self.log_base)      # older than we keep: skip, flag the gap
-                    text = "".join(self.log)[start - self.log_base:]
-                    return {"next": end, "text": text, "gap": start != frm}
-                left = deadline - time.time()
-                if left <= 0:
-                    return {"next": end, "text": ""}
-                self.wake.wait(min(0.25, left))
-            if stop and stop():
-                return {"next": end, "text": ""}
-
-    def drain(self, ms, coalesce=0.015, stop=None):
-        """Console output, long-poll style: return the moment anything is there (after a blink to
-        gather the rest of the burst), otherwise wait up to `ms`. ms=0 = take what is buffered and
-        return now. Waiting out the full window even when data arrived immediately is what made
-        the browser console feel laggy - the echo sat in the reply for up to a quarter second.
-        `stop()` is asked every quarter second; True ends the wait early WITHOUT taking anything -
-        the panel aborts its long-poll on every tab switch, and a handler left waiting here would
-        otherwise swallow the next 15 s of console output on behalf of a browser that is gone."""
-        out = self.take()
-        if out or ms <= 0:
-            return out
-        deadline = time.time() + ms / 1000.0
-        while True:
-            with self.wake:
-                if not self.buf:
-                    left = deadline - time.time()
-                    if left <= 0:
-                        return ""
-                    self.wake.wait(min(0.25, left))
-                out = self._take_locked()
-            if out:
-                time.sleep(coalesce)                 # let the rest of the burst land
-                return out + self.take()
-            if stop and stop():
-                return ""
 
     def send(self, data):
         with self.ser_lock:
@@ -913,16 +945,21 @@ class Board:
                     s.flush()             # take the bytes - forever when it is halted under
                 return True               # OpenOCD, with every console request behind the lock
             except Exception:
-                self.ser = None
+                self.close_serial()       # not just dropped: an open handle keeps the port refused
                 return False
 
     def send_or_raise(self, data, slice_size=256):
         """send() for scripted runs: a failure is an error, not a silent half-paste. Written in
         slices with the port lock released in between, so the reader can take the echo the
         board sends back - a board whose echo nobody reads stops reading itself."""
+        until = time.time() + 10
         for at in range(0, len(data), slice_size):
-            if not self.send(data[at:at + slice_size]):
-                raise ConsoleError("console write to %s failed (port gone?)" % self.port)
+            while not self.send(data[at:at + slice_size]):
+                # A board just back on USB takes nothing for a few seconds. One key can go again;
+                # of more, some may have arrived.
+                if len(data) > 1 or time.time() > until:
+                    raise ConsoleError("console write to %s failed (port gone?)" % self.port)
+                time.sleep(0.5)
             if at + slice_size < len(data):
                 time.sleep(0.005)
 
@@ -939,139 +976,226 @@ class Board:
                 return self.ser_error or "cannot open %s" % self.port
         return None
 
-    def to_prompt(self, sink):
-        """Ctrl-C, then wait until the board sits at its REPL prompt.
-
-        A board running code.py answers Ctrl-C with a traceback and "Press any key to enter
-        the REPL" - and the next byte, whatever it is, only enters the REPL. Sent blind after
-        a fixed pause, Ctrl-E was that byte: no paste mode, and the script went line by line
-        into the plain prompt (a SyntaxError at the first indented line, seen on a Fruit Jam
-        mid-game). So wait for the prompt, answer the any-key question with a bare Enter if
-        that is what came, and wait for the prompt again."""
-        self.send_or_raise(b"\x03")
-        if (self.wait_console(sink, 3000, lambda t: at_prompt(t) or PRESS_ANY_KEY in t)
-                and not at_prompt("".join(sink))):
-            self.send_or_raise(b"\r")
-            self.wait_console(sink, 3000, at_prompt)
-
-    def run_repl(self, code, ms=6000):
-        """Paste-mode a snippet into the REPL and return what it printed. Paste mode is
-        what keeps indentation intact - sending a block line by line runs half of it.
-        Reads through a tap, so the console keeps showing the run as it happens."""
+    def need_console(self):
         err = self.console_error()
         if err:
             raise ConsoleError(err)
-        with self.repl_lock:                              # two scripts at once would interleave
-            with self.tap(exclusive=True) as sink:
-                self.to_prompt(sink)
-                self.send_or_raise(b"\x05")               # Ctrl-E: paste mode
-                self.wait_console(sink, 1000, lambda t: t.rstrip().endswith("==="))
-                marked = 'print("%s")\n%s' % (REPL_MARK, code)
-                self.send_or_raise(marked.replace("\r\n", "\n").replace("\n", "\r").encode())
-                time.sleep(0.1)
-                self.send_or_raise(b"\x04")               # Ctrl-D: run it
-                out = self.collect(sink, ms, done=lambda t: repl_done(t) or end_marked(t))
-        # Paste mode echoes every line back, so the raw capture is the script itself followed by
-        # its output. The marker is printed AFTER the echo, so the last one splits the two.
-        if REPL_MARK in out:
-            out = out.split(REPL_MARK)[-1]
-        out = out.replace("\r\n", "\n").replace("\r", "\n").strip()
-        while out.endswith(">>>"):                    # the prompt the REPL leaves behind
-            out = out[:-3].rstrip()
-        return out
 
-    def get_info(self, refresh=False):
-        """Board identity, read once and kept for the life of the agent - it does not change
-        while the board is plugged in, and re-probing would interrupt whatever is running."""
-        if self.info is not None and not refresh:
-            return self.info
-        err = self.console_error()
-        if err:
-            return {"error": err}
-        out = self.run_repl(snippets()["info"]["code"], 6000)
-        info = {"raw_tail": out[-400:]}
-        for line in out.splitlines():
-            if line.startswith("DEVAGENT_INFO "):
-                try:
-                    info = ast.literal_eval(line[len("DEVAGENT_INFO "):])   # never eval():
-                    if not isinstance(info, dict):                              # the board wrote it
-                        raise ValueError("not a dict")
-                except Exception as e:
-                    info = {"error": "the DEVAGENT_INFO line is not plain data (%s)"
-                                     % type(e).__name__, "raw_tail": out[-400:]}
+    def stop_program(self):
+        """Ctrl-C to a running code.py, until it has stopped: at "press any key", or at the REPL's
+        prompt when a key was waiting in the board's input. The title names code.py a moment
+        before Ctrl-C interrupts it; one that came too early was a key, so it is sent again."""
+        at, done = self.stream.end, b"Code done running."
+        for _ in range(3):
+            self.send_or_raise(b"\x03")
+            if self.stream.find(at, [done, PRESS_ANY_KEY, PROMPT], 1500):
                 break
         else:
-            info["error"] = "no reply - is the board at a REPL prompt? (try a soft reboot)"
-        info["probed_at"] = int(time.time())
-        self.info = info
-        return info
+            raise Refused(503, "the program did not stop for Ctrl-C")
+        self.stream.find(at, [PRESS_ANY_KEY, PROMPT], 10000)
 
-    def reset(self, mode="soft"):
-        """soft = Ctrl-D (re-runs code.py). hard = a real reset: over the probe when one is
-        running, otherwise microcontroller.reset() from the REPL."""
-        err = self.console_error() if (mode == "soft" or not self.ocd_running()) else None
-        if err:
-            return {"mode": mode, "error": err}
-        if mode == "soft":
-            self.drain(150)
-            self.send(b"\x03")
-            time.sleep(0.3)
-            self.send(b"\x04")
-            return {"mode": "soft"}
+    def to_repl(self, interrupt):
+        """To the REPL's prompt; Refused 409 when a program runs and may not be interrupted.
+
+        A board running code.py answers Ctrl-C with "Press any key to enter the REPL", and the
+        next byte, whatever it is, only enters the REPL: sent blind, Ctrl-E was that byte and
+        the script went line by line into the plain prompt. So every step waits for its answer."""
+        s = self.stream
+        s.started(20000)
+        unknown = s.status is None
+        if unknown:                          # Enter tells: a REPL answers with a prompt
+            at = s.end
+            self.send_or_raise(b"\r")
+            if s.wait(at, b">>> ", 2500):
+                return
+        if unknown or s.running():
+            if not interrupt:
+                raise Refused(409, "program running")
+            if not unknown:
+                self.stop_program()
+            else:                            # that Enter may go past "press any key" at once
+                at = s.end
+                self.send_or_raise(b"\x03")
+                hit = s.find(at, [b">>> ", PRESS_ANY_KEY], 3000)
+                if hit and hit[1] == b">>> ":
+                    return
+        if s.status != "REPL":
+            at = s.end
+            self.send_or_raise(b"\r")
+            if not s.wait(at, b">>> ", 8000):
+                raise Refused(503, "the REPL did not start")
+
+    def paste(self, source):
+        """source through paste mode, which keeps indentation and does no line editing. Returns
+        the offset its echo begins at."""
+        s = self.stream
+        at = s.end
+        self.send_or_raise(b"\x05")
+        hit = s.find(at, [b"=== "], 700)
+        if not hit:                          # someone's half-typed line is there: drop it
+            at = s.end
+            self.send_or_raise(b"\x03")
+            s.wait(at, PROMPT, 2000)
+            self.send_or_raise(b"\x05")
+            hit = s.find(at, [b"=== "], 3000)
+        if not hit:
+            raise Refused(503, "the REPL did not enter paste mode")
+        self.send_or_raise(source.replace("\n", "\r").encode() + b"\x04")
+        return hit[0] + 4
+
+    def exec(self, code, timeout_ms=10000, interrupt=False):
+        """Runs code in the REPL's variables: {"ok", "output", "value", "error"}, as the lab."""
+        self.need_console()
+        s = self.stream
+        with self.repl_lock:                 # two scripts at once would interleave
+            self.to_repl(interrupt)
+            quiet = [s.end, None]
+            s.quiet.append(quiet)
+            try:
+                for attempt in (1, 2):
+                    if not s.helper:
+                        s.wait(self.paste(RUNNER), PROMPT, 15000)
+                        s.helper = True
+                    call = "__api(%s)\n" % py_literal(code)
+                    at = self.paste(call)    # (a Pico drawing the echo takes about 1 ms a character)
+                    hit = s.find(at, [START, PROMPT], 10000 + 4 * len(call))
+                    if hit and hit[1] == START:
+                        break
+                    s.helper = False         # a new VM no title told of - or no memory for it
+                else:
+                    said = s.since(at).decode("utf-8", "replace")
+                    said = said[said.rfind("Traceback"):] if "Traceback" in said else said[-300:]
+                    return {"ok": False, "output": "", "value": None,
+                            "error": said.replace(">>> ", "").strip() or "the REPL did not answer"}
+                quiet[1] = hit[0] + len(START) + 2
+            finally:
+                quiet[1] = quiet[1] or s.end
+            at = hit[0]
+            finished = s.wait(at, DONE, timeout_ms)
+            if not finished:
+                self.send_or_raise(b"\x03")
+                s.wait(at, DONE, 3000)
+            s.wait(at, PROMPT, 3000)
+            out = s.since(at)
+        out = out[out.find(b"\n") + 1:].partition(DONE)[0]
+        out, raised, error = out.partition(ERROR)
+        out, has, value = out.partition(VALUE)
+        text = lambda x: x.decode("utf-8", "replace")
+        return {"ok": finished and not raised, "output": text(out),
+                "value": text(value).splitlines()[0] if has else None,
+                "error": "timeout" if not finished else text(error) if raised else None}
+
+    def reload(self):
+        """code.py from the start, in a fresh VM."""
+        self.need_console()
+        with self.repl_lock:
+            self.stream.started(20000)
+            if self.stream.status is None:
+                self.to_repl(True)
+            elif self.stream.running():
+                self.stop_program()
+            self.stream.restarting()
+            self.send_or_raise(b"\x04")
+
+    def reset(self):
+        """A real reset: over the probe when one is running, otherwise from the REPL."""
         if self.ocd_running():
             try:
-                return {"mode": "hard", "via": "probe", "output": self.ocd_tcl("reset run")}
-            except Exception as e:
-                return {"mode": "hard", "via": "probe", "error": repr(e)}
-        self.send(b"\x03")
-        time.sleep(0.25)
-        self.send(b"import microcontroller; microcontroller.reset()\r\n")
-        self.info = None                                  # identity is re-probed after a reset
-        return {"mode": "hard", "via": "repl"}
+                return {"via": "probe", "output": self.ocd_tcl("reset run")}
+            finally:
+                self.stream.forget()
+        self.need_console()
+        with self.repl_lock:
+            self.to_repl(True)
+            self.send_or_raise(b"import microcontroller; microcontroller.reset()\r\n")
+            self.stream.forget()
+        return {"via": "repl"}
+
+    # ---- what it is ----
+    def can(self):
+        """The parts of the API this board has, from its settings: a part stays listed while the
+        board is unplugged (and answers 503), so a client need not ask again."""
+        out = []
+        if self.port:
+            out += ["console", "exec", "interrupt", "reload"]
+        if self.path or (self.port and cpfs):
+            out.append("files")
+        if self.video:
+            out += ["display", "video"]
+        if self.port or self.ocd:
+            out.append("reset")
+        if self.port:
+            out.append("bootloader")
+        out.append("uf2")
+        if self.ocd:
+            out.append("ocd")
+        return out + ["note"]
+
+    def info(self):
+        """GET /api/info: from the drive's boot_out.txt and the console, so nothing is interrupted."""
+        drive = self.drive()
+        ident = (drive_identity(drive) if drive else None) or {}
+        m = re.search(r"CircuitPython (\S+) on ", ident.get("name") or "")
+        out = {"api_version": API_VERSION, "target": "board",
+               "version": self.stream.version or (m.group(1) if m else None),
+               "machine": ident.get("board"), "board": ident.get("board_id"),
+               "id": self.id, "label": self.label, "port": self.port, "drive": drive,
+               "drive_free": None, "drive_total": None, "uid": self.uid, "boot": BOOT,
+               "status": self.stream.status, "can": self.can()}
+        if drive:
+            try:
+                st = shutil.disk_usage(drive)
+                out["drive_free"], out["drive_total"] = st.free, st.total
+            except OSError:
+                pass
+        return out
 
     # ---- files: one API, two backends ----
     def _repl_fs(self):
         return ReplFs(self)
 
     def list(self, sub, recursive):
+        """[{"path" from the drive's root, "dir", "size"}], sorted, a folder before what is in it."""
+        sub = clean_path(sub)
+        out = []
         if self.fs_mode() == "repl":
             with self._repl_fs() as f:
-                out, stack = [], ["/" + (sub or "").strip("/")]
-                while stack:
-                    d = stack.pop(0)
-                    for name in f.listdir(d):
-                        p = d.rstrip("/") + "/" + name
-                        isdir = f.isdir(p)
-                        out.append({"name": p.lstrip("/"), "dir": isdir,
-                                    "size": 0 if isdir else f.getsize(p)})
-                        if isdir and recursive:
-                            stack.append(p)
-                return out
+                if sub and not f.isdir("/" + sub):
+                    raise FileNotFoundError("no such folder: %s" % sub)
+
+                def walk(d):
+                    for name in sorted(f.listdir("/" + d)):
+                        p = d + "/" + name if d else name
+                        folder = f.isdir("/" + p)
+                        out.append({"path": p, "dir": folder, "size": 0 if folder else f.getsize("/" + p)})
+                        if folder and recursive:
+                            walk(p)
+                walk(sub)
+            return out
         root = self.join(sub)
         if not os.path.isdir(root):
-            raise FileNotFoundError("no such directory: %s" % sub)
-        out = []
-        if recursive:
-            for dirpath, dirnames, filenames in os.walk(root):
-                rel = os.path.relpath(dirpath, self.drive()).replace("\\", "/")
-                rel = "" if rel == "." else rel + "/"
-                for d in sorted(dirnames):
-                    out.append({"name": rel + d, "size": 0, "dir": True})
-                for n in sorted(filenames):
-                    out.append({"name": rel + n, "dir": False,
-                                "size": os.path.getsize(os.path.join(dirpath, n))})
-        else:
-            names = sorted(os.listdir(root), key=lambda n: (not os.path.isdir(os.path.join(root, n)), n))
-            for n in names:
-                full = os.path.join(root, n)
-                isdir = os.path.isdir(full)
-                out.append({"name": n, "size": 0 if isdir else os.path.getsize(full), "dir": isdir})
+            raise FileNotFoundError("no such folder: %s" % sub)
+
+        def walk(full, d):
+            for name in sorted(os.listdir(full)):
+                here, p = os.path.join(full, name), d + "/" + name if d else name
+                folder = os.path.isdir(here)
+                try:
+                    out.append({"path": p, "dir": folder, "size": 0 if folder else os.path.getsize(here)})
+                    if folder and recursive and not os.path.islink(here):
+                        walk(here, p)
+                except OSError:              # the host's own folders ("System Volume Information")
+                    pass
+        walk(root, sub)
         return out
 
     def read(self, name):
+        name = clean_path(name, need=True)
         if self.fs_mode() == "repl":
             with self._repl_fs() as f:
-                return f.read_file("/" + name.lstrip("/"))
+                if not f.isfile("/" + name):
+                    raise FileNotFoundError("no such file: %s" % name)
+                return f.read_file("/" + name)
         p = self.join(name)
         if not os.path.isfile(p):
             raise FileNotFoundError("no such file: %s" % name)
@@ -1079,62 +1203,85 @@ class Board:
             return fh.read()
 
     def write(self, name, body):
+        """Written, flushed, closed and read back: the reply is about what is on the drive."""
+        name = clean_path(name, need=True)
         if self.fs_mode() == "repl":
             with self._repl_fs() as f:
-                parent = "/" + "/".join(name.strip("/").split("/")[:-1])
-                if parent != "/":
-                    try:
-                        f.makedirs(parent)
-                    except Exception:
-                        pass
-                f.write_file("/" + name.lstrip("/"), body)
-                back = f.read_file("/" + name.lstrip("/"))
-            return {"size": len(back), "sha256": hashlib.sha256(back).hexdigest(),
-                    "matches_sent": back == body, "via": "repl"}
-        p = self.join(name)
-        parent = os.path.dirname(p)
-        if parent and not os.path.isdir(parent):
-            os.makedirs(parent, exist_ok=True)
-        with open(p, "wb") as f:
-            f.write(body)
-            f.flush()
-            os.fsync(f.fileno())
-        with open(p, "rb") as f:
-            ondisk = f.read()
-        sync_drive()
+                if f.isdir("/" + name):
+                    raise IsADirectoryError("a folder of that name is there")
+                if "/" in name:
+                    f.makedirs("/" + name.rsplit("/", 1)[0])
+                f.write_file("/" + name, body)
+                ondisk = f.read_file("/" + name)
+        else:
+            p = self.join(name)
+            if os.path.isdir(p):
+                raise IsADirectoryError("a folder of that name is there")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
+            with open(p, "rb") as f:
+                ondisk = f.read()
+            sync_drive()
         return {"size": len(ondisk), "sha256": hashlib.sha256(ondisk).hexdigest(),
                 "matches_sent": ondisk == body}
 
-    def delete(self, name):
+    def write_and_run(self, name, body):
+        """The program stopped, the file written at the REPL, then Ctrl-D: code.py starts once.
+
+        Written into a running board, code.py starts by auto-reload before the Ctrl-D, and the
+        interrupted program's "Code done running." passes for the new one's. At the prompt
+        auto-reload is off. `next` is where the new run begins on the console."""
+        self.need_console()
+        with self.repl_lock:
+            self.to_repl(True)
+            try:
+                res = self.write(name, body)
+                time.sleep(0.4)              # let the drive settle before the reload
+            finally:                         # after a failed write the stopped program runs again
+                if self.fs_mode() == "repl":
+                    self.to_repl(True)       # cpfs had the port: to a prompt we have seen
+                at = self.stream.end
+                self.stream.restarting()
+                self.send_or_raise(b"\x04")
+        return dict(res, next=at)
+
+    def delete(self, name, recursive):
+        name = clean_path(name, need=True)
         if self.fs_mode() == "repl":
             with self._repl_fs() as f:
-                f.remove("/" + name.lstrip("/"))
+                if f.isdir("/" + name):
+                    if f.listdir("/" + name) and not recursive:
+                        raise FileExistsError(NOT_EMPTY % name)
+                    (f.rmtree if recursive else f.rmdir)("/" + name)
+                elif f.isfile("/" + name):
+                    f.remove("/" + name)
+                else:
+                    raise FileNotFoundError("no such file: %s" % name)
             return
         p = self.join(name)
-        if not os.path.isfile(p):
+        if os.path.isdir(p):
+            if os.listdir(p) and not recursive:
+                raise FileExistsError(NOT_EMPTY % name)
+            shutil.rmtree(p)
+        elif os.path.isfile(p):
+            os.remove(p)
+        else:
             raise FileNotFoundError("no such file: %s" % name)
-        os.remove(p)
         sync_drive()
 
     def mkdir(self, name):
+        name = clean_path(name, need=True)
         if self.fs_mode() == "repl":
             with self._repl_fs() as f:
-                f.makedirs("/" + name.strip("/"))
-            return
-        os.makedirs(self.join(name), exist_ok=True)
-        sync_drive()
-
-    def rmdir(self, name, recursive):
-        if self.fs_mode() == "repl":
-            with self._repl_fs() as f:
-                (f.rmtree if recursive else f.rmdir)("/" + name.strip("/"))
+                f.makedirs("/" + name)
             return
         p = self.join(name)
-        if not os.path.isdir(p):
-            raise FileNotFoundError("no such directory: %s" % name)
-        if not recursive and os.listdir(p):
-            raise FileExistsError("%s is not empty (recursive=1 removes it with its contents)" % name)
-        shutil.rmtree(p) if recursive else os.rmdir(p)
+        if os.path.isfile(p):
+            raise FileExistsError("a file of that name is there")
+        os.makedirs(p, exist_ok=True)
         sync_drive()
 
     # ---- debug probe (own ports, so boards do not collide) ----
@@ -1351,6 +1498,7 @@ class Board:
             time.sleep(0.2)
             with self.ser_lock:
                 self.close_serial()
+            self.stream.forget()
         touch_error = None
         if method in ("touch", "auto") and serial is not None and self.port:
             with self.ser_lock:                       # keeps the reader from reopening the port
@@ -1395,6 +1543,7 @@ class ReplFs:
         except Exception:
             pass
         finally:
+            self.board.stream.forget()
             self.board.ser_lock.release()
         return False
 
@@ -1536,6 +1685,12 @@ def serial_open_error(port, exc):
     return "cannot open %s: %s" % (port, text.strip() or type(exc).__name__)
 
 
+def port_path(name):
+    """A port's name with its links resolved. Not on Windows: there realpath opens the device, and
+    a Bluetooth COM port nobody answers on takes seconds and then raises."""
+    return name if os.name == "nt" else os.path.realpath(name)
+
+
 def port_lookup(ports, name):
     """The comports() entry for a configured port name: by name, by what a symlink such as
     /dev/serial/by-id/... resolves to, or the macOS tty./cu. twin of the same device."""
@@ -1545,11 +1700,11 @@ def port_lookup(ports, name):
     if p is not None:
         return p
     try:
-        real = os.path.realpath(name)
+        real = port_path(name)
     except OSError:
         return None
     for dev, p in ports.items():
-        if dev != name and os.path.realpath(dev) == real:
+        if dev != name and port_path(dev) == real:
             return p
     if sys.platform == "darwin":
         twin = name.replace("/dev/tty.", "/dev/cu.", 1) if name.startswith("/dev/tty.") \
@@ -1563,7 +1718,7 @@ def stable_port_name(dev):
     (ttyACM0 becomes ttyACM1 after a re-plug next to another board), else `dev` itself."""
     try:
         for link in sorted(glob.glob("/dev/serial/by-id/*")):
-            if os.path.realpath(link) == os.path.realpath(dev):
+            if port_path(link) == port_path(dev):
                 return link
     except OSError:
         pass
@@ -1784,17 +1939,6 @@ def drop_board(bid):
 def boards_ordered():
     with BOARDS_LOCK:
         return sorted(BOARDS.values(), key=lambda b: (b.index, b.id))
-
-
-def pick_board(q):
-    """?board=id, or the only one configured. Never guesses between several."""
-    bid = (q.get("board") or [None])[0]
-    with BOARDS_LOCK:
-        if bid:
-            return BOARDS.get(bid)
-        if len(BOARDS) == 1:
-            return next(iter(BOARDS.values()))
-    return None
 
 
 def have_ffmpeg():
@@ -2062,6 +2206,17 @@ class Capture:
             return (self.frame if fresh else None), self.seq
 
 
+def jpeg_to_png(jpg):
+    """A frame as the PNG the lab's display gives: 8-bit RGB, unfiltered, which cpapi reads
+    without a library. It has been through JPEG: exact colours are not to be expected."""
+    r = subprocess.run([ARGS.ffmpeg, "-v", "error", "-f", "mjpeg", "-i", "-", "-frames:v", "1",
+                        "-pix_fmt", "rgb24", "-c:v", "png", "-pred", "none", "-f", "image2pipe", "-"],
+                       input=jpg, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    if not r.stdout:
+        raise Refused(502, "ffmpeg made no PNG: %s" % r.stderr.decode("utf-8", "replace")[-300:])
+    return r.stdout
+
+
 CAPTURES = {}
 CAPTURES_LOCK = threading.Lock()
 
@@ -2114,7 +2269,49 @@ def discover():
 
 
 # ---------------------------------------------------------------- server ----
-BODY_REQUIRED = ("/boards", "/serial/write", "/repl", "/uf2", "/ocd/cmd", "/ocd/flash", "/run", "/note")
+# A board's endpoints: (method, path under /boards/<id>) -> the Handler method, and those whose
+# token may come in the URL: an <img> and a download link cannot send a header.
+API = {
+    ("GET", "/api/info"): "api_info",
+    ("GET", "/api/console"): "api_console", ("POST", "/api/console"): "api_type",
+    ("POST", "/api/exec"): "api_exec",
+    ("POST", "/api/interrupt"): "api_interrupt", ("POST", "/api/reload"): "api_reload",
+    ("GET", "/api/files"): "api_files", ("GET", "/api/file"): "api_read",
+    ("PUT", "/api/file"): "api_write", ("DELETE", "/api/file"): "api_delete",
+    ("POST", "/api/dir"): "api_mkdir",
+    ("GET", "/api/display"): "api_display", ("GET", "/api/video"): "api_video",
+    ("POST", "/api/reset"): "api_reset",
+    ("GET", "/api/note"): "api_note", ("POST", "/api/note"): "api_note",
+    ("DELETE", "/api/note"): "api_note",
+    ("GET", "/api/bootloader"): "api_bootloader",
+    ("POST", "/api/bootloader/enter"): "api_bootloader_enter", ("POST", "/api/uf2"): "api_uf2",
+    ("GET", "/api/ocd"): "api_ocd", ("POST", "/api/ocd/start"): "api_ocd_start",
+    ("POST", "/api/ocd/stop"): "api_ocd_stop", ("POST", "/api/ocd/cmd"): "api_ocd_cmd",
+    ("POST", "/api/ocd/flash"): "api_ocd_flash",
+}
+URL_TOKEN = ("/api/display", "/api/video", "/api/file")
+BODY_REQUIRED = ("/boards", "/api/console", "/api/exec", "/api/file", "/api/uf2", "/api/ocd/cmd",
+                 "/api/ocd/flash")
+# The rest of the lab's API: what only a virtual board can answer.
+LAB_ONLY = ("state", "panel", "trace", "heap", "claimed", "faults", "after-run", "audio", "ble", "i2c",
+            "quit")
+# The API before version 12 and what does its work now (%s: the board's address).
+GONE = {
+    "/list": "GET %s/api/files?path=", "/file": "GET, PUT or DELETE %s/api/file?path=",
+    "/mkdir": "POST %s/api/dir?path=", "/dir": "DELETE %s/api/file?path=&recursive=1",
+    "/free": "GET %s/api/info", "/info": "GET %s/api/info",
+    "/serial/read": "GET %s/api/console?since=", "/serial/tail": "GET %s/api/console?since=",
+    "/serial/write": "POST %s/api/console", "/serial/reboot": "POST %s/api/reload",
+    "/repl": "POST %s/api/exec", "/snippet": "GET /snippets, then POST %s/api/exec",
+    "/run": "PUT %s/api/file?path=code.py&reload=1, then GET %s/api/console",
+    "/reset": "POST %s/api/reload, or %s/api/reset", "/video": "GET %s/api/video",
+    "/snapshot": "GET %s/api/display", "/note": "%s/api/note",
+    "/bootloader/status": "GET %s/api/bootloader",
+    "/bootloader/enter": "POST %s/api/bootloader/enter", "/uf2": "POST %s/api/uf2",
+    "/ocd/status": "GET %s/api/ocd", "/ocd/start": "POST %s/api/ocd/start",
+    "/ocd/stop": "POST %s/api/ocd/stop", "/ocd/cmd": "POST %s/api/ocd/cmd",
+    "/ocd/flash": "POST %s/api/ocd/flash",
+}
 ALLOWED_HOSTS = set()                         # lower-case names this agent answers to (host_allowed)
 ALLOWED_ORIGINS = set()                       # lower-case foreign origins allowed to call the API
 
@@ -2190,7 +2387,7 @@ class Handler(BaseHTTPRequestHandler):
 
     replied = False                               # a reply has started: an error can only be logged
 
-    def _dispatch(self, handler):
+    def _dispatch(self, method):
         """Every verb goes through here: the gate, then the handler, and whatever it raises
         becomes a status - 400 for a caller's mistake, 404 for a missing file, 503 when the
         board's drive or console is not there, 500 for the rest. Handlers used to wrap
@@ -2200,14 +2397,16 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         try:
             if self._gate(u, q):
-                handler(u, q)
+                self._route(method, u.path, q)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
             return                                # the client left; nothing to tell it
         except Exception as e:
             if self.replied:                      # mid-stream (video): only the log can know
                 print("[%s] %s: %r" % (self.path.split("?")[0], type(e).__name__, e))
                 return
-            if isinstance(e, BadRequest):
+            if isinstance(e, Refused):
+                code, msg = e.status, str(e)
+            elif isinstance(e, BadRequest):
                 code, msg = 400, str(e)
             elif isinstance(e, DriveMissing):
                 code, msg = 503, str(e)
@@ -2244,6 +2443,10 @@ class Handler(BaseHTTPRequestHandler):
         self._start(code, "application/json", len(body))
         self.wfile.write(body)
 
+    def _bytes(self, data, ctype, cache=None):
+        self._start(200, ctype, len(data), cache)
+        self.wfile.write(data)
+
     def _result(self, res, failed=503):
         """A board operation's result dict: 200, or `failed` when it reports an error - so a
         caller that only looks at the status still learns that nothing happened."""
@@ -2271,8 +2474,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self, need=False):
         """The request body, or None after an error reply has been sent. Only a body whose
-        length is declared is accepted: a chunked one would be read as empty and, for PUT
-        /file, written as an empty file and reported as verified."""
+        length is declared is accepted: a chunked one would be read as empty and, for a PUT
+        of a file, written as an empty file and reported as verified."""
         if self.headers.get("Transfer-Encoding"):
             self._json(411, {"error": "chunked request bodies are not supported - "
                                       "send a Content-Length"})
@@ -2321,290 +2524,291 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         if not TOKEN or u.path in ("/", "/ui.html", "/version"):
             return True
-        given = self.headers.get("X-Token") or (q.get("token") or [""])[0] or ""
-        if hmac.compare_digest(given.encode("utf-8"), TOKEN.encode("utf-8")):
+        scheme, _, given = (self.headers.get("Authorization") or "").partition(" ")
+        if scheme.lower() != "bearer":
+            given = ""
+        if not given and self.command == "GET" and u.path.endswith(URL_TOKEN):
+            given = (q.get("token") or [""])[0]
+        if hmac.compare_digest(given.strip().encode("utf-8"), TOKEN.encode("utf-8")):
             return True
-        self._json(401, {"error": "token required"})
+        self._json(401, {"error": "X-Token is gone in v12: send Authorization: Bearer TOKEN"
+                         if self.headers.get("X-Token") else "token required"})
         return False
 
     def do_OPTIONS(self):
-        """CORS preflight for an --allow-origin page (X-Token / PUT trigger one)."""
-        u = urlparse(self.path)
+        """CORS preflight for an --allow-origin page (Authorization / PUT trigger one)."""
         origin = (self.headers.get("Origin") or "").rstrip("/").lower()
         if origin not in ALLOWED_ORIGINS:
             return self._json(403, {"error": "origin not allowed"})
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin"))
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "X-Token, Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Vary", "Origin")
         self.end_headers()
 
-    def _board(self, q):
-        b = pick_board(q)
-        if b is None:
-            with BOARDS_LOCK:
-                known = sorted(BOARDS)
-            self._json(404, {"error": "no such board; pass ?board=<id> (configured: %s)" % known})
-        return b
-
     def do_GET(self):
-        self._dispatch(self._get)
+        self._dispatch("GET")
 
     def do_PUT(self):
-        self._dispatch(self._put)
+        self._dispatch("PUT")
 
     def do_DELETE(self):
-        self._dispatch(self._delete)
+        self._dispatch("DELETE")
 
     def do_POST(self):
-        self._dispatch(self._post)
+        self._dispatch("POST")
 
-    def _get(self, u, q):
-        if u.path in ("/", "/ui.html"):
-            try:
-                with open(os.path.join(HERE, "ui.html"), "rb") as f:
-                    page = f.read()
-            except Exception as e:
-                return self._text(500, "ui.html not found next to devagent.py (%r)" % e)
-            self._start(200, "text/html; charset=utf-8", len(page))
-            self.wfile.write(page)
-            return
-        if u.path == "/version":
-            return self._json(200, {"agent": AGENT_VERSION, "auth": bool(TOKEN)})
-        if u.path == "/health":
-            return self._json(200, {
-                "agent": AGENT_VERSION, "uptime_s": int(time.time() - STARTED),
-                "pyserial": serial is not None, "cpfs": cpfs is not None,
-                "auth": bool(TOKEN), "boards": [b.status() for b in boards_ordered()],
-            })
-        if u.path == "/discover":
-            return self._json(200, discover())
-        if u.path == "/snippets":
-            return self._json(200, [{"id": v["id"], "label": v["label"], "builtin": v["builtin"]}
-                                    for v in snippets().values()])
-        if u.path == "/boards":
-            return self._json(200, [b.status() for b in boards_ordered()])
-        if u.path == "/bootloader/status":
-            vol = uf2_volume()
-            return self._json(200, {"volume": vol, "in_bootloader": vol is not None,
-                                    "info": uf2_info(vol) if vol else []})
-        b = self._board(q)
+    def _route(self, method, path, q):
+        m = re.match(r"/boards/([^/]+)(/api/.*)$", path)
+        if not m and not path.startswith("/api/"):
+            return self._agent(method, path, q)
+        with BOARDS_LOCK:
+            known = sorted(BOARDS)
+            if m:
+                b, path = BOARDS.get(unquote(m.group(1))), m.group(2)
+            else:                                    # the only one; never a guess between several
+                b = BOARDS[known[0]] if len(known) == 1 else None
         if b is None:
-            return
-        if u.path == "/note":
-            return self._json(200, note_of(b.id))
-        if u.path == "/serial/read":
-            return self._text(200, b.drain(qint(q, "ms", 1500, 0, MS_MAX),   # ms=0: non-blocking
-                                           stop=self._client_gone))
-        if u.path == "/serial/tail":
-            return self._json(200, b.tail(qint(q, "from", -1, -1), qint(q, "ms", 1500, 0, MS_MAX),
-                                          stop=self._client_gone))
-        if u.path == "/ocd/status":
-            return self._json(200, {"running": b.ocd_running(), "ports": b.ocd_ports(),
-                                    "cfg": b.ocd})
-        if u.path in ("/video", "/snapshot"):
-            dev = (q.get("device") or [b.video])[0]
-            if not dev:
-                return self._json(404, {"error": "no capture device set for board %r" % b.id})
-            if not have_ffmpeg():
-                return self._json(503, {"error": "ffmpeg not found on the agent host "
-                                                 "(install it, or pass --ffmpeg <path>)"})
-            size = qstr(q, "size", b.video_size or "")
-            if size and not re.fullmatch(r"\d+x\d+", size):
-                raise BadRequest("?size must look like 640x480")
-            cap = capture_for(dev, qint(q, "w", 0, 0, 7680), qint(q, "fps", 12, 1, 60),
-                              size or None)
-            cap.acquire()
-            try:
-                if u.path == "/snapshot":
-                    jpg, _ = cap.wait_frame(-1, 12)      # -1: the frame already in hand will do
-                    if not jpg:
-                        return self._json(502, {"error": "no frame from %r: %s%s"
-                                                % (dev, cap.err or "timed out",
-                                                   " (capture size %s - clear it if the card "
-                                                   "cannot do that mode)" % cap.size
-                                                   if cap.size else "")})
-                    self._start(200, "image/jpeg", len(jpg), cache="no-store")
-                    self.wfile.write(jpg)
-                    return
-                # MJPEG: the browser shows this straight in an <img>, no player needed
-                self._start(200, "multipart/x-mixed-replace; boundary=frame", cache="no-store")
-                seq = -1
-                while True:
-                    jpg, seq = cap.wait_frame(seq, 15)
-                    if jpg is None:
-                        return
-                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
-                                     b"Content-Length: %d\r\n\r\n" % len(jpg))
-                    self.wfile.write(jpg)
-                    self.wfile.write(b"\r\n")
-            except ConnectionError:
-                return                    # the tab closed (WinError 10053 on Windows) - just stop
-            finally:
-                cap.release()
-        if u.path == "/info":
-            return self._result(b.get_info(qflag(q, "refresh")))
-        if u.path == "/free":
-            st = shutil.disk_usage(b.join(""))    # join() says 503 when the drive is gone
-            return self._json(200, {"free": st.free, "total": st.total, "used": st.used})
-        if u.path == "/list":
-            return self._json(200, b.list(qstr(q, "dir", ""), qflag(q, "recursive")))
-        if u.path == "/file":
-            data = b.read(qstr(q, "name"))
-            self._start(200, "application/octet-stream", len(data))
-            self.wfile.write(data)
-            return
-        return self._json(404, {"error": "unknown path"})
+            raise Refused(404, "no such board; the address is /boards/ID/api/... (configured: %s)"
+                          % (", ".join(known) or "none"))
+        name = API.get((method, path))
+        if name is None:
+            part = path.split("/")[2]
+            if part in LAB_ONLY:
+                raise Refused(404, "%s: only CP Desktop Lab has this, not a real board" % path)
+            raise Refused(404, "no such endpoint")
+        body = b""
+        if method in ("PUT", "POST"):
+            body = self._body(need=path in BODY_REQUIRED)
+            if body is None:
+                return
+        getattr(self, name)(b, q, body)
 
-    def _put(self, u, q):
-        if u.path != "/file":
-            return self._json(404, {"error": "unknown path"})
-        b = self._board(q)
-        if b is None:
-            return
-        body = self._body(need=True)
-        if body is None:
-            return
-        name = qstr(q, "name")
-        if not qflag(q, "force"):
-            why = autorun_guard(name, body)
-            if why:
-                return self._json(409, {"error": why})
-        return self._json(200, b.write(name, body))
-
-    def _delete(self, u, q):
-        if u.path == "/boards":
+    # ---- the agent ----
+    def _agent(self, method, path, q):
+        if method == "GET":
+            if path in ("/", "/ui.html"):
+                try:
+                    with open(os.path.join(HERE, "ui.html"), "rb") as f:
+                        page = f.read()
+                except Exception as e:
+                    return self._text(500, "ui.html not found next to devagent.py (%r)" % e)
+                return self._bytes(page, "text/html; charset=utf-8")
+            if path == "/version":
+                return self._json(200, {"agent": AGENT_VERSION, "auth": bool(TOKEN)})
+            if path == "/health":
+                return self._json(200, {
+                    "agent": AGENT_VERSION, "uptime_s": int(time.time() - STARTED),
+                    "pyserial": serial is not None, "cpfs": cpfs is not None,
+                    "auth": bool(TOKEN), "boards": [b.status() for b in boards_ordered()],
+                })
+            if path == "/discover":
+                return self._json(200, discover())
+            if path == "/snippets":
+                return self._json(200, list(snippets().values()))
+            if path == "/boards":
+                return self._json(200, [b.status() for b in boards_ordered()])
+        if method == "DELETE" and path == "/boards":
             bid = (q.get("id") or [None])[0]
             return self._json(200, {"removed": bool(bid and drop_board(bid))})
-        b = self._board(q)
-        if b is None:
-            return
-        if u.path == "/note":
-            return self._json(200, set_note(b.id, ""))
-        if u.path == "/file":
-            name = qstr(q, "name")
-            b.delete(name)
-            return self._json(200, {"deleted": name})
-        if u.path == "/dir":
-            name = qstr(q, "name")
-            b.rmdir(name, qflag(q, "recursive"))
-            return self._json(200, {"removed": name})
-        return self._json(404, {"error": "unknown path"})
-
-    def _post(self, u, q):
-        body = self._body(need=u.path in BODY_REQUIRED)
-        if body is None:
-            return
-        if u.path == "/shutdown":
-            threading.Thread(target=stop_server, daemon=True).start()
-            return self._json(200, {"shutdown": True})
-        if u.path == "/boards":
+        if method == "POST" and path in ("/boards", "/shutdown"):
+            body = self._body(need=path in BODY_REQUIRED)
+            if body is None:
+                return
+            if path == "/shutdown":
+                threading.Thread(target=stop_server, daemon=True).start()
+                return self._json(200, {"shutdown": True})
             spec = json.loads(body.decode("utf-8") or "{}")
             if not isinstance(spec, dict):
                 raise BadRequest("the body must be a JSON object")
             return self._json(200, add_board(spec).status())
-        b = self._board(q)
-        if b is None:
-            return
-        if u.path == "/note":
-            return self._json(200, set_note(b.id, body.decode("utf-8", "replace")))
-        if u.path == "/serial/write":
-            return self._json(200, {"sent": b.send(body)})
-        if u.path == "/reset":
-            mode = qstr(q, "mode", "soft")
-            if mode not in ("soft", "hard"):
-                raise BadRequest("?mode must be soft or hard")
-            return self._result(b.reset(mode))
-        if u.path == "/repl":
-            out = b.run_repl(body.decode("utf-8", "replace"), qint(q, "ms", 6000, 0, RUN_MS_MAX))
-            return self._json(200, {"output": out})
-        if u.path == "/snippet":
-            sid = qstr(q, "id")
-            snip = snippets().get(sid)
-            if snip is None:
-                return self._json(404, {"error": "no snippet %r" % sid})
-            ms = qint(q, "ms", 6000, 0, RUN_MS_MAX)
-            out = b.run_repl(snip["code"], ms)
-            note = None
-            if not out.strip():
-                note = ("the board sent nothing back in %d ms - is %s really this board's REPL, "
-                        "and is the board past its boot (a program in code.py that never yields "
-                        "still answers Ctrl-C)?" % (ms, b.port))
-            return self._json(200, {"id": sid, "label": snip["label"], "output": out, "note": note})
-        if u.path == "/serial/reboot":
-            b.drain(200)
-            b.send(b"\x03")
-            time.sleep(0.3)
-            b.send(b"\x04")
-            return self._json(200, {"rebooted": True})
-        if u.path == "/bootloader/enter":
-            return self._result(b.bootloader_enter(bl_method(q), qfloat(q, "timeout", 20, 0, 300)))
-        if u.path == "/uf2":
-            if body[:4] != b"UF2\n":
-                return self._json(400, {"error": "body is not a UF2 image (bad magic)"})
-            vol = uf2_volume()
-            if vol is None and qflag(q, "enter", True):
-                r = b.bootloader_enter(bl_method(q), qfloat(q, "timeout", 20, 0, 300))
-                vol = r.get("volume")
-                if vol is None:
-                    return self._json(503, {"error": "could not enter the bootloader: %s"
-                                            % r.get("error"), "detail": r})
+        if path in GONE:
+            base = "/boards/" + quote((q.get("board") or ["ID"])[0])
+            raise Refused(404, "%s is gone in v12: %s" % (path, GONE[path].replace("%s", base)))
+        raise Refused(404, "unknown path")
+
+    # ---- a board: what CP Desktop Lab answers too ----
+    def api_info(self, b, q, body):
+        self._json(200, b.info())
+
+    def api_console(self, b, q, body):
+        since = qclamp(q, "since", 0, 0)
+        if (q.get("boot") or [BOOT])[0] != BOOT:
+            since = 0                                # an offset of another run of the agent
+        wait = (q.get("wait") or [""])[0]
+        self._json(200, b.stream.read(
+            since, wait.encode("utf-8") or None, qclamp(q, "timeout_ms", 0, 0, MS_MAX),
+            qclamp(q, "max", CONSOLE_KEEP, 1, CONSOLE_KEEP), self._client_gone))
+
+    def api_type(self, b, q, body):
+        b.need_console()
+        b.send_or_raise(body)
+        self._json(200, {"written": len(body)})
+
+    def api_exec(self, b, q, body):
+        spec = json.loads(body.decode("utf-8") or "{}")
+        if not isinstance(spec, dict) or not isinstance(spec.get("code"), str):
+            raise BadRequest('the body needs "code", a string')
+        ms = spec.get("timeout_ms", 10000)
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+            raise BadRequest("timeout_ms must be a number")
+        self._json(200, b.exec(spec["code"], min(RUN_MS_MAX, max(1, ms)), bool(spec.get("interrupt"))))
+
+    def api_interrupt(self, b, q, body):
+        b.need_console()
+        b.send_or_raise(b"\x03")
+        self._json(200, {})
+
+    def api_reload(self, b, q, body):
+        b.reload()
+        self._json(200, {})
+
+    def _files(self, b, q, call):
+        """A file operation. On a board with no drive it goes through the REPL, so a running
+        program is asked about first, as for exec."""
+        if b.fs_mode() != "repl":
+            return call()
+        b.need_console()
+        with b.repl_lock:
+            b.to_repl(qflag(q, "interrupt"))
+            return call()
+
+    def api_files(self, b, q, body):
+        path, recursive = (q.get("path") or [""])[0], qflag(q, "recursive")
+        self._json(200, self._files(b, q, lambda: b.list(path, recursive)))
+
+    def api_read(self, b, q, body):
+        self._bytes(self._files(b, q, lambda: b.read(qpath(q))), "application/octet-stream")
+
+    def api_write(self, b, q, body):
+        name = qpath(q)
+        if not qflag(q, "force"):
+            why = autorun_guard(name, body)
+            if why:
+                raise Refused(409, why)
+        if qflag(q, "reload"):
+            return self._json(200, b.write_and_run(name, body))
+        at = b.stream.end
+        self._json(200, dict(self._files(b, q, lambda: b.write(name, body)), next=at))
+
+    def api_delete(self, b, q, body):
+        self._files(b, q, lambda: b.delete(qpath(q), qflag(q, "recursive")))
+        self._json(200, {})
+
+    def api_mkdir(self, b, q, body):
+        self._files(b, q, lambda: b.mkdir(qpath(q)))
+        self._json(200, {})
+
+    def _capture(self, b, q):
+        """The board's capture, opened (the caller releases it)."""
+        dev = (q.get("device") or [b.video])[0]
+        if not dev:
+            raise Refused(404, "no capture device set for board %r" % b.id)
+        if not have_ffmpeg():
+            raise Refused(503, "ffmpeg not found on the agent host (install it, or pass --ffmpeg <path>)")
+        size = qstr(q, "size", b.video_size or "")
+        if size and not re.fullmatch(r"\d+x\d+", size):
+            raise BadRequest("?size must look like 640x480")
+        cap = capture_for(dev, qint(q, "w", 0, 0, 7680), qint(q, "fps", 12, 1, 60), size or None)
+        cap.acquire()
+        return cap
+
+    def api_display(self, b, q, body):
+        if (q.get("name") or ["DISPLAY"])[0] != "DISPLAY":
+            raise Refused(404, "no such display")
+        cap = self._capture(b, q)
+        try:
+            jpg, _ = cap.wait_frame(-1, 12)          # -1: the frame already in hand will do
+        finally:
+            cap.release()
+        if not jpg:
+            raise Refused(502, "no frame from %r: %s%s" % (
+                cap.dev, cap.err or "timed out",
+                " (capture size %s - clear it if the card cannot do that mode)" % cap.size
+                if cap.size else ""))
+        self._bytes(jpeg_to_png(jpg), "image/png", cache="no-store")
+
+    # ---- a board: what only a real one has ----
+    def api_video(self, b, q, body):
+        """MJPEG: the browser shows this straight in an <img>, no player needed."""
+        cap = self._capture(b, q)
+        try:
+            self._start(200, "multipart/x-mixed-replace; boundary=frame", cache="no-store")
+            seq = -1
+            while True:
+                jpg, seq = cap.wait_frame(seq, 15)
+                if jpg is None:
+                    return
+                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
+                                 b"Content-Length: %d\r\n\r\n" % len(jpg))
+                self.wfile.write(jpg)
+                self.wfile.write(b"\r\n")
+        except ConnectionError:
+            return                        # the tab closed (WinError 10053 on Windows) - just stop
+        finally:
+            cap.release()
+
+    def api_reset(self, b, q, body):
+        self._json(200, b.reset())
+
+    def api_note(self, b, q, body):
+        if self.command == "GET":
+            return self._json(200, note_of(b.id))
+        self._json(200, set_note(b.id, body.decode("utf-8", "replace")))
+
+    def api_bootloader(self, b, q, body):
+        vol = uf2_volume()
+        self._json(200, {"volume": vol, "in_bootloader": vol is not None,
+                         "info": uf2_info(vol) if vol else []})
+
+    def api_bootloader_enter(self, b, q, body):
+        self._result(b.bootloader_enter(bl_method(q), qint(q, "timeout_ms", 20000, 0, RUN_MS_MAX) / 1000))
+
+    def api_uf2(self, b, q, body):
+        if body[:4] != b"UF2\n":
+            raise BadRequest("body is not a UF2 image (bad magic)")
+        enter_s = qint(q, "enter_timeout_ms", 20000, 0, RUN_MS_MAX) / 1000
+        back_s = qint(q, "wait_timeout_ms", 25000, 0, RUN_MS_MAX) / 1000
+        vol = uf2_volume()
+        if vol is None and qflag(q, "enter", True):
+            res = b.bootloader_enter(bl_method(q), enter_s)
+            vol = res.get("volume")
             if vol is None:
-                return self._json(503, {"error": unmounted_label("RPI-RP2", "RP2350")
-                                        or "no UF2 volume; enter the bootloader first"})
-            res = uf2_write(body, vol)
-            if res.get("ok") and qflag(q, "wait", True):
-                res["drive_back"] = wait_for(b.drive, qfloat(q, "wait_s", 25, 0, 300))
-            return self._json(200, res)
-        if u.path == "/ocd/start":
-            return self._result(b.ocd_start(qstr(q, "cfg", "") or None))
-        if u.path == "/ocd/stop":
-            return self._json(200, b.ocd_stop())
-        if u.path == "/ocd/cmd":
-            if not b.ocd_running():
-                return self._json(503, {"error": "openocd is not running for this board",
-                                        "log": b.ocd_log() or None})
-            return self._json(200, {"output": b.ocd_tcl(body.decode("utf-8", "replace"))})
-        if u.path == "/ocd/flash":
-            if not body:
-                return self._json(400, {"error": "body must be the firmware image"})
-            return self._result(b.ocd_flash(body, qflag(q, "verify", True),
-                                            qflag(q, "reset", True),
-                                            qaddr(q, "offset", 0)), failed=502)
-        if u.path == "/mkdir":
-            name = qstr(q, "name")
-            b.mkdir(name)
-            return self._json(200, {"created": name})
-        if u.path == "/run":
-            name = qstr(q, "name", "code.py")
-            if not qflag(q, "force"):
-                why = autorun_guard(name, body)
-                if why:
-                    return self._json(409, {"error": why})
-            # The same order as Adafruit's circuitpython_runner: to the REPL prompt FIRST, then
-            # the file, then Ctrl-D. Writing code.py into a running board starts it (auto-reload)
-            # before we do, and interrupting a running program prints "Code done running." -
-            # which used to end the capture before the new program had said a word. At the
-            # prompt auto-reload is off and a stale "Code done" cannot be in what we read.
-            ms = qint(q, "ms", 8000, 0, RUN_MS_MAX)   # a bad one is refused before anything moves
-            err = b.console_error()                   # no console: no reboot and no capture
-            if err:
-                raise ConsoleError(err)
-            with b.repl_lock, b.tap() as sink:        # a private copy: the panel's console poll
-                b.to_prompt(sink)                     # would otherwise take the output first
-                res = b.write(name, body)
-                time.sleep(0.4)                       # let the drive settle before the reload
-                started = sum(len(chunk) for chunk in sink)
-                b.send(b"\x04")
-                out = b.collect(sink, ms,
-                                done=lambda t: end_marked(t[started:]) or code_done(t[started:]))
-                res["output"] = out[started:]
-                res["stopped"] = run_stopped(res["output"])
-            return self._json(200, res)
-        return self._json(404, {"error": "unknown path"})
+                return self._json(503, {"error": "could not enter the bootloader: %s"
+                                        % res.get("error"), "detail": res})
+        if vol is None:
+            raise Refused(503, unmounted_label("RPI-RP2", "RP2350")
+                          or "no UF2 volume; enter the bootloader first")
+        res = uf2_write(body, vol)
+        b.stream.forget()
+        if res.get("ok") and qflag(q, "wait", True):
+            res["drive_back"] = wait_for(b.drive, back_s)
+        self._json(200, res)
+
+    def api_ocd(self, b, q, body):
+        self._json(200, {"running": b.ocd_running(), "ports": b.ocd_ports(), "cfg": b.ocd})
+
+    def api_ocd_start(self, b, q, body):
+        self._result(b.ocd_start(qstr(q, "cfg", "") or None))
+
+    def api_ocd_stop(self, b, q, body):
+        self._json(200, b.ocd_stop())
+
+    def api_ocd_cmd(self, b, q, body):
+        if not b.ocd_running():
+            return self._json(503, {"error": "openocd is not running for this board",
+                                    "log": b.ocd_log() or None})
+        self._json(200, {"output": b.ocd_tcl(body.decode("utf-8", "replace"))})
+
+    def api_ocd_flash(self, b, q, body):
+        if not body:
+            raise BadRequest("body must be the firmware image")
+        res = b.ocd_flash(body, qflag(q, "verify", True), qflag(q, "reset", True), qaddr(q, "offset", 0))
+        b.stream.forget()
+        self._result(res, failed=502)
 
 
 def parse_add(spec):
@@ -2712,7 +2916,8 @@ def main():
                 import urllib.request
                 urllib.request.urlopen(urllib.request.Request(
                     "http://127.0.0.1:%d/shutdown" % ARGS.port, data=b"", method="POST",
-                    headers={"X-Token": ARGS.token or ""}), timeout=3)
+                    headers={"Authorization": "Bearer " + (ARGS.token or ""),
+                             "X-Token": ARGS.token or ""}), timeout=3)     # (before v12)
             except Exception:
                 pass
             time.sleep(1.0)

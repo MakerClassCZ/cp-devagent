@@ -4,3 +4,5 @@ devagent.json.*
 __pycache__/
 *.pyc
 .venv/
+# from MakerClassCZ/circuitpython-filesystem, put here by hand
+cpfs.py

@@ -11,17 +11,19 @@ arg = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:8100"
 HOST, _, port = arg.partition(":")
 PORT = int(port or 8100)
 PUBLIC = {"/", "/ui.html", "/version"}
-PATHS = ["/health", "/discover", "/boards", "/snippets", "/bootloader/status", "/list", "/file?name=devagent_authprobe.txt",
-         "/free", "/serial/read?ms=0", "/serial/tail?from=-1&ms=0", "/ocd/status", "/video", "/snapshot", "/info",
-         "/serial/write", "/reset?mode=soft", "/repl?ms=100", "/snippet?id=mem", "/serial/reboot",
-         "/bootloader/enter?method=repl", "/uf2", "/ocd/start", "/ocd/stop", "/ocd/cmd", "/ocd/flash",
-         "/mkdir?name=devagent_authprobe_dir", "/run?name=devagent_authprobe.py&ms=100", "/dir?name=devagent_authprobe_dir",
-         "/boards?id=authprobe", "/shutdown", "/nonexistent"]
+A = "/boards/devagent_authprobe/api"
+PATHS = ["/health", "/discover", "/boards", "/snippets", "/boards?id=authprobe", "/shutdown", "/nonexistent",
+         "/api/info", "/api/files", "/api/file?path=devagent_authprobe.txt", "/api/console?since=0"] + [A + p for p in (
+         "/info", "/console?since=0", "/exec", "/interrupt", "/reload", "/files", "/file?path=devagent_authprobe.txt",
+         "/file?path=devagent_authprobe.py&reload=1", "/dir?path=devagent_authprobe_dir", "/display", "/video", "/reset",
+         "/note", "/bootloader", "/bootloader/enter?method=repl", "/uf2", "/ocd", "/ocd/start", "/ocd/stop", "/ocd/cmd",
+         "/ocd/flash", "/nonexistent")] + ["/list", "/file?name=devagent_authprobe.txt", "/repl?ms=100", "/run?ms=100"]
 METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "TRACE"]
 PUBLIC_PATHS = ["/", "/ui.html", "/version", "/ui.html/../health", "/./health", "//health", "/health/", "/HEALTH",
                 "/version/../health", "/health%00", "/health;x", "/%68ealth", "/health?", "/../health"]
-TOKENS = [("none", {}), ("empty header", {"X-Token": ""}), ("wrong header", {"X-Token": "wrong"}),
-          ("lowercase header", {"x-token": "wrong"}), ("bearer", {"Authorization": "Bearer wrong"}),
+TOKENS = [("none", {}), ("empty bearer", {"Authorization": "Bearer "}), ("no token", {"Authorization": "Bearer"}),
+          ("bare", {"Authorization": "wrong"}), ("bearer", {"Authorization": "Bearer wrong"}),
+          ("old header", {"X-Token": "wrong"}),
           ("cookie", {"Cookie": "token=wrong; X-Token=wrong"}), ("basic", {"Authorization": "Basic d3Jvbmc6d3Jvbmc="})]
 QUERY_TOKENS = ["?token=", "?token=wrong", "?token=%00", "?token[]=wrong", "?TOKEN=wrong", "?token=wrong&token="]
 
@@ -94,14 +96,14 @@ st, hd, data = req("GET", "/health", {"Origin": "https://evil.example"})
 check("Origin evil (no token)", st, {403, 401}, data)
 if "Access-Control-Allow-Origin" in hd and hd["Access-Control-Allow-Origin"] in ("*", "https://evil.example"):
     surprises.append("CORS header reflects a foreign origin: %s" % hd["Access-Control-Allow-Origin"])
-st, hd, data = req("OPTIONS", "/file?name=x", {"Origin": "https://evil.example",
+st, hd, data = req("OPTIONS", "/api/file?path=x", {"Origin": "https://evil.example",
                                                "Access-Control-Request-Method": "PUT"})
 if hd.get("Access-Control-Allow-Origin") in ("*", "https://evil.example"):
     surprises.append("preflight allows a foreign origin: %s" % hd)
 
 # 5. gate before body: a PUT that announces 10 MB but sends 10 bytes must be answered at once
 s = socket.create_connection((HOST, PORT), timeout=6)
-s.sendall(b"PUT /file?name=devagent_authprobe.txt HTTP/1.1\r\nHost: %s\r\nContent-Length: 10000000\r\n\r\n0123456789"
+s.sendall(b"PUT /api/file?path=devagent_authprobe.txt HTTP/1.1\r\nHost: %s\r\nContent-Length: 10000000\r\n\r\n0123456789"
           % HOST.encode())
 t0 = time.time()
 try:

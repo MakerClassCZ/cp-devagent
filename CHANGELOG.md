@@ -3,6 +3,37 @@
 Versions are the `AGENT_VERSION` the agent reports in `/version` and `/health` (the panel
 checks it matches its own). Older versions were internal.
 
+## 12 — the API of CP Desktop Lab
+
+A board now answers the control API of [CP Desktop Lab](https://github.com/MakerClassCZ/cp-desktop-lab),
+so one script, client and MCP server drive a virtual board and a real one. **The old API is gone**,
+without a transition: an old address answers 404 with its replacement, and `X-Token` 401 with what to
+send instead.
+
+* **Addresses.** A board is `/boards/<id>/api/...` (or `/api/...` when it is the only one) in place of
+  `?board=`. The token goes in `Authorization: Bearer`; in the URL only for `display`, `video` and
+  `file`. The table is in the README.
+* **The console** has offsets and is never consumed: `/api/console` waits for a text, and two panels
+  no longer take each other's output.
+* **`/api/exec`** replaces `/repl`: the value and the exception come back apart from the output, the
+  REPL's variables last, and a running program is stopped only when `interrupt` says so. A short call
+  on a PicoPad takes 0.5 s.
+* **Files** are one endpoint for files and folders. `PUT ...&reload=1` writes and starts `code.py` once,
+  and says where its output begins; it replaces `/run`. On a board with no USB drive, file requests no
+  longer stop a running program unasked.
+* **`/api/info`** comes from `boot_out.txt` and the terminal title. Looking at a board in the panel no
+  longer interrupts its program.
+* **`/api/display`** is a PNG, in place of the JPEG of `/snapshot`.
+* **Client.** `Agent` and its boards replace the class `Dev`; a board is the lab's `cpapi.Board`. The
+  commands are the same. Exit status: 64 wrong arguments, 69 no agent (was 2); `run` 1 when the time
+  was up, 2 safe mode, 3 an exception.
+* **`cp_mcp.py --attach URL`**, the lab's MCP server on one board, and an agent skill
+  (`devagent_client.py skill install`).
+* **A board that left comes back sooner (Windows).** Looking for it under another COM number opened
+  every other port, a Bluetooth one for seconds, and could end in a 500.
+* **A reload takes its time.** From a Ctrl-D to the next run the status is `starting`, and what is asked
+  meanwhile waits: a board with Wi-Fi needs seconds for it.
+
 ## 11 — a note on a board
 
 * **`/note`.** Several people and agents share the same boards and flash them minutes apart. A

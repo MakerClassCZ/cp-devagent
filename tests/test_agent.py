@@ -5,10 +5,10 @@ a subprocess in a temp directory (so the repo's devagent.json is never touched).
     python tests/test_agent.py                      # the same
 
 What the suite checks: the token gate, file operations with verified writes, parameter
-validation and the status of a failed operation, the console paths a scripted run trips over
-(REPL windows, long-poll, the non-consuming tail), the registry under concurrent edits and a
-drive whose UID changed, the ffmpeg capture (when ffmpeg is installed), the Python client, and
-that a shutdown leaves nothing behind."""
+validation and the status of a failed operation, the console's offsets and long-poll, the
+registry under concurrent edits and a drive whose UID changed, the ffmpeg capture (when ffmpeg
+is installed), the Python client, and that a shutdown leaves nothing behind. What needs a REPL
+that runs Python (exec, run, the recipes runner) is in test_repl.py, on CP Desktop Lab."""
 import hashlib, json, os, shutil, socket, subprocess, sys, tempfile, threading, time, unittest
 import urllib.request, urllib.error
 
@@ -32,7 +32,7 @@ def req(method, path, body=None, token=TOKEN, timeout=30, raw=False):
     """(status, json-or-text). A non-2xx answer is returned, not raised."""
     r = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), data=body, method=method)
     if token is not None:
-        r.add_header("X-Token", token)
+        r.add_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(r, timeout=timeout) as resp:
             data, status, ctype = resp.read(), resp.status, resp.headers.get("Content-Type", "")
@@ -88,6 +88,9 @@ def tearDownModule():
     shutil.rmtree(WORK, ignore_errors=True)
 
 
+API = "/boards/fake/api"
+
+
 class Auth(unittest.TestCase):
     def test_no_token_is_401(self):
         self.assertEqual(req("GET", "/health", token=None)[0], 401)
@@ -96,10 +99,32 @@ class Auth(unittest.TestCase):
     def test_panel_is_public_but_data_is_not(self):
         status, page = req("GET", "/", token=None)
         self.assertEqual(status, 200); self.assertIn("<title>", page)
-        self.assertEqual(req("GET", "/list?board=fake", token=None)[0], 401)
+        self.assertEqual(req("GET", API + "/files", token=None)[0], 401)
 
-    def test_token_in_query_works(self):
-        self.assertEqual(req("GET", "/health?token=" + TOKEN, token=None)[0], 200)
+    def test_token_in_the_url_only_where_a_header_is_impossible(self):
+        """An <img> and a download link cannot send a header; everything else must."""
+        q = "token=" + TOKEN
+        self.assertEqual(req("GET", API + "/file?path=boot_out.txt&" + q, token=None)[0], 200)
+        self.assertEqual(req("GET", API + "/display?" + q, token=None)[0], 404)   # past the gate: no capture
+        for method, path in (("GET", "/health?"), ("GET", API + "/info?"), ("GET", API + "/files?"),
+                             ("PUT", API + "/file?path=x&"), ("DELETE", API + "/file?path=x&")):
+            self.assertEqual(req(method, path + q, b"" if method == "PUT" else None, token=None)[0], 401, path)
+
+    def test_the_old_header_is_told_what_to_send(self):
+        r = urllib.request.Request("http://127.0.0.1:%d/health" % PORT, headers={"X-Token": TOKEN})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r, timeout=10)
+        self.assertEqual(cm.exception.code, 401)
+        self.assertIn("Bearer", cm.exception.read().decode())
+
+    def test_an_old_address_names_the_new_one(self):
+        for method, path, want in (("GET", "/list?board=fake", "/boards/fake/api/files"),
+                                   ("POST", "/repl?board=fake", "/boards/fake/api/exec"),
+                                   ("POST", "/run?board=fake&name=code.py", "reload=1"),
+                                   ("PUT", "/file?board=fake&name=x", "/boards/fake/api/file"),
+                                   ("GET", "/serial/tail?board=fake", "/boards/fake/api/console")):
+            status, j = req(method, path, b"x" if method != "GET" else None)
+            self.assertEqual(status, 404, path); self.assertIn(want, j["error"])
 
     def test_health_shape(self):
         status, h = req("GET", "/health")
@@ -114,59 +139,88 @@ class Auth(unittest.TestCase):
 class Files(unittest.TestCase):
     def test_put_is_verified_then_readable(self):
         body = b"print('hello')\n" * 100
-        status, j = req("PUT", "/file?board=fake&name=t.py", body)
+        status, j = req("PUT", API + "/file?path=t.py", body)
         self.assertEqual(status, 200)
         self.assertTrue(j["matches_sent"]); self.assertEqual(j["sha256"], hashlib.sha256(body).hexdigest())
-        self.assertEqual(req("GET", "/file?board=fake&name=t.py", raw=True), (200, body))
-        self.assertEqual(req("DELETE", "/file?board=fake&name=t.py")[0], 200)
-        self.assertEqual(req("DELETE", "/file?board=fake&name=t.py")[0], 404)
+        self.assertEqual(req("GET", API + "/file?path=t.py", raw=True), (200, body))
+        self.assertEqual(req("GET", "/api/file?path=t.py", raw=True), (200, body))     # the only board
+        self.assertEqual(req("DELETE", API + "/file?path=t.py")[0], 200)
+        self.assertEqual(req("DELETE", API + "/file?path=t.py")[0], 404)
 
     def test_odd_names_and_directories(self):
-        req("POST", "/mkdir?board=fake&name=sub%20dir", b"")
-        req("PUT", "/file?board=fake&name=sub%20dir/it%27s%20%3Cb%3E.py", b"x")
-        status, rows = req("GET", "/list?board=fake&dir=sub%20dir")
-        self.assertEqual([(r["name"], r["dir"]) for r in rows], [("it's <b>.py", False)])
-        status, rows = req("GET", "/list?board=fake&recursive=1")
-        self.assertIn("sub dir/it's <b>.py", [r["name"] for r in rows])
-        self.assertEqual(req("POST", "/mkdir?board=fake&name=sub%20dir", b"")[0], 200)     # idempotent
-        self.assertEqual(req("DELETE", "/dir?board=fake&name=sub%20dir")[0], 409)          # not empty
-        self.assertEqual(req("DELETE", "/dir?board=fake&name=sub%20dir&recursive=1")[0], 200)
-        self.assertEqual(req("GET", "/list?board=fake&dir=sub%20dir")[0], 404)
+        req("POST", API + "/dir?path=sub%20dir", b"")
+        req("PUT", API + "/file?path=sub%20dir/it%27s%20%3Cb%3E.py", b"x")
+        status, rows = req("GET", API + "/files?path=sub%20dir")
+        self.assertEqual([(r["path"], r["dir"]) for r in rows], [("sub dir/it's <b>.py", False)])
+        status, rows = req("GET", API + "/files?recursive=1")
+        self.assertIn("sub dir/it's <b>.py", [r["path"] for r in rows])
+        self.assertEqual(req("POST", API + "/dir?path=sub%20dir", b"")[0], 200)        # idempotent
+        self.assertEqual(req("DELETE", API + "/file?path=sub%20dir")[0], 409)          # not empty
+        self.assertEqual(req("DELETE", API + "/file?path=sub%20dir&recursive=1")[0], 200)
+        self.assertEqual(req("GET", API + "/files?path=sub%20dir")[0], 404)
 
     def test_paths_stay_inside_the_drive(self):
-        for name in ("../x", "%2e%2e/x", "a/../../x"):
-            self.assertEqual(req("GET", "/file?board=fake&name=" + name)[0], 400, name)
-        status, body = req("GET", "/file?board=fake&name=/etc/passwd")      # absolute = drive-relative
+        for name in ("../x", "%2e%2e/x", "a/../../x", "a/..%5C..%5Cx"):
+            for method in ("GET", "PUT", "DELETE"):
+                self.assertEqual(req(method, API + "/file?path=" + name, b"x" if method == "PUT" else None)[0],
+                                 400, (method, name))
+        status, body = req("GET", API + "/file?path=/etc/passwd")      # absolute = drive-relative
         self.assertEqual(status, 404); self.assertNotIn("root:", str(body))
-        self.assertEqual(req("GET", "/file?board=fake")[0], 400)              # ?name missing
-        self.assertEqual(req("PUT", "/file?board=fake", b"x")[0], 400)
-        self.assertEqual(req("GET", "/file?board=fake&name=nope.py")[0], 404)
+        self.assertEqual(req("GET", API + "/file")[0], 400)              # ?path missing
+        self.assertEqual(req("PUT", API + "/file", b"x")[0], 400)
+        self.assertEqual(req("DELETE", API + "/file?path=/")[0], 400)    # never the drive itself
+        self.assertEqual(req("GET", API + "/file?path=nope.py")[0], 404)
+
+    def test_a_link_out_of_the_drive_is_not_followed(self):
+        os.symlink("/etc", os.path.join(BOARD.drive, "out"))
+        try:
+            self.assertEqual(req("GET", API + "/file?path=out/passwd")[0], 400)
+            self.assertNotIn("out/passwd", [r["path"] for r in req("GET", API + "/files?recursive=1")[1]])
+        finally:
+            os.remove(os.path.join(BOARD.drive, "out"))
 
     def test_bootloader_loop_guard(self):
         body = b"import microcontroller\nmicrocontroller.on_next_reset(microcontroller.RunMode.BOOTLOADER)\n"
-        status, j = req("PUT", "/file?board=fake&name=code.py", body)
-        self.assertEqual(status, 409); self.assertIn("bootloader", j["error"])
-        self.assertEqual(req("PUT", "/file?board=fake&name=code.py&force=1", body)[0], 200)
-        req("DELETE", "/file?board=fake&name=code.py")
+        for extra in ("", "&reload=1"):
+            status, j = req("PUT", API + "/file?path=code.py" + extra, body)
+            self.assertEqual(status, 409); self.assertIn("bootloader", j["error"])
+        self.assertEqual(req("PUT", API + "/file?path=code.py&force=1", body)[0], 200)
+        req("DELETE", API + "/file?path=code.py")
 
-    def test_free(self):
-        status, j = req("GET", "/free?board=fake")
-        self.assertEqual(status, 200); self.assertGreater(j["total"], 0)
+    def test_info_without_touching_the_board(self):
+        """Identity comes from boot_out.txt and the console: nothing is typed, a program runs on."""
+        at = req("GET", API + "/console?since=0")[1]["end"]
+        status, i = req("GET", API + "/info")
+        self.assertEqual(status, 200)
+        self.assertEqual((i["api_version"], i["target"], i["id"], i["version"], i["board"], i["uid"]),
+                         (1, "board", "fake", "10.0.0", "fake_board", UID))
+        self.assertGreater(i["drive_total"], 0); self.assertIsNone(i["status"])
+        self.assertTrue({"console", "exec", "files", "note", "uf2"} <= set(i["can"]))
+        self.assertFalse({"display", "ocd", "state"} & set(i["can"]))
+        self.assertEqual(req("GET", API + "/console?since=0")[1]["end"], at)
 
 
 class Validation(unittest.TestCase):
     CASES = [
-        ("GET", "/serial/read?board=fake&ms=x", 400), ("GET", "/serial/read?board=fake&ms=999999", 400),
-        ("GET", "/serial/tail?board=fake&from=-5", 400), ("POST", "/reset?board=fake&mode=zap", 400),
-        ("POST", "/bootloader/enter?board=fake&method=zzz", 400), ("POST", "/snippet?board=fake", 400),
-        ("POST", "/snippet?board=fake&id=nope", 404), ("GET", "/nope", 404), ("GET", "/list?board=other", 404),
-        ("GET", "/list?board=fake&dir=nope", 404),
+        ("GET", API + "/console?since=x", 400), ("GET", API + "/console?timeout_ms=x", 400),
+        ("POST", API + "/bootloader/enter?method=zzz", 400), ("GET", "/nope", 404),
+        ("POST", API + "/exec", 400), ("GET", API + "/nope", 404), ("POST", API + "/info", 404),
+        ("GET", "/boards/other/api/files", 404), ("GET", API + "/files?path=nope", 404),
+        ("GET", API + "/state", 404), ("GET", API + "/ble/bonds", 404), ("GET", API + "/display", 404),
+        ("POST", API + "/uf2", 400), ("POST", API + "/ocd/cmd", 503),
     ]
 
     def test_status_codes(self):
         for method, path, want in self.CASES:
             status, j = req(method, path, b"" if method == "POST" else None)
             self.assertEqual(status, want, path); self.assertIn("error", j)
+        self.assertIn("only CP Desktop Lab", req("GET", API + "/state")[1]["error"])
+
+    def test_a_long_wait_is_shortened_not_refused(self):
+        """A client asks for the time it has left, any number of it: cpapi relies on that."""
+        BOARD.say("there\r\n")
+        self.assertEqual(req("GET", API + "/console?since=0&timeout_ms=9999999&max=99999999")[0], 200)
+        self.assertEqual(req("GET", API + "/console?since=-5")[0], 200)
 
     def test_registry_input(self):
         for body in ('{x', '[1]', '{"id":"b2","baud":"fast"}', '{"id":"fake","fs":"bad"}',
@@ -178,130 +232,91 @@ class Validation(unittest.TestCase):
         self.assertTrue(b[0]["serial_open"], "a rejected edit must not touch the board")
 
     def test_failed_operation_is_not_200(self):
-        # the fake board does not answer the info probe: the result carries an error -> 503
-        status, j = req("GET", "/info?board=fake&refresh=1", timeout=60)
+        status, j = req("POST", API + "/ocd/start", b"")
         self.assertEqual(status, 503); self.assertIn("error", j)
+
+    def test_exec_on_a_repl_that_runs_nothing(self):
+        """The fake board takes the paste and gives a prompt back: an answer, not a long wait."""
+        t = time.time()
+        status, j = req("POST", API + "/exec", b'{"code": "6*7", "interrupt": true}', timeout=60)
+        self.assertEqual((status, j["ok"]), (200, False), j); self.assertTrue(j["error"])
+        self.assertLess(time.time() - t, 12)
 
 
 class Console(unittest.TestCase):
-    def repl(self, code, ms=6000):
-        t = time.time()
-        status, j = req("POST", "/repl?board=fake&ms=%d" % ms, code.encode(), timeout=ms / 1000 + 10)
-        self.assertEqual(status, 200, j)
-        return j["output"], time.time() - t
+    def end(self):
+        return req("GET", API + "/console?since=0")[1]["end"]
 
-    def test_repl_collects_until_the_prompt(self):
-        out, took = self.repl("OUT first\nSLEEP 1\nOUT second")
-        self.assertIn("first", out); self.assertIn("second", out)
-        self.assertLess(took, 3, "returns as soon as the prompt is back, not after ms")
-
-    def test_repl_first_output_late(self):
-        out, _ = self.repl("SLEEP 0.6\nOUT late")
-        self.assertIn("late", out)
-
-    def test_repl_does_not_leak_between_calls(self):
-        self.repl("OUT third")
-        out, _ = self.repl("OUT fourth")
-        self.assertIn("fourth", out); self.assertNotIn("third", out)
-
-    def test_repl_window_expires_with_partial_output(self):
-        out, took = self.repl("OUT early\nSLEEP 3\nOUT never", ms=1000)
-        self.assertIn("early", out); self.assertNotIn("never", out); self.assertLess(took, 2.5)
-        time.sleep(3.2)                                     # let the fake finish its script
-
-    def run_code(self, code, ms=8000):
-        t0 = time.time()
-        status, j = req("POST", "/run?board=fake&name=code.py&ms=%d" % ms, code.encode(), timeout=60)
-        self.assertEqual(status, 200, j)
-        self.assertTrue(j["matches_sent"])
-        req("DELETE", "/file?board=fake&name=code.py")
-        return j, time.time() - t0
-
-    def test_run_sees_the_reboot(self):
-        j, _ = self.run_code("OUT hello from code.py\nSLEEP 0.3\nOUT bye")
-        self.assertIn("soft reboot", j["output"]); self.assertIn("code.py output:", j["output"])
-        self.assertIn("hello from code.py", j["output"]); self.assertIn("bye", j["output"])
-        self.assertEqual(j["stopped"], "Code done running.")
-
-    def test_run_while_code_runs(self):
-        """Interrupting the program that was running prints "Code done running." too - that
-        must not end the capture before the uploaded one has started (the old order wrote,
-        then Ctrl-C'd, and returned with the OLD program's traceback as the output)."""
-        req("POST", "/serial/write?board=fake", b"\x04")     # reboot: code.py runs for ~2 s
-        time.sleep(0.3)
-        j, took = self.run_code("OUT fresh start\nSLEEP 0.2\nOUT fresh end")
-        self.assertIn("fresh start", j["output"]); self.assertIn("fresh end", j["output"])
-        self.assertNotIn("KeyboardInterrupt", j["output"])   # the old program's end is not ours
-        self.assertEqual(j["stopped"], "Code done running.")
-        self.assertLess(took, 6)
-
-    def test_run_stops_at_end_mark(self):
-        """LLM-Recipes convention: a script that printed ~~END~~ is done, whatever follows."""
-        j, took = self.run_code("OUT PASS: sensor found\nOUT ~~END~~\nSLEEP 4\nOUT late", ms=20000)
-        self.assertIn("PASS: sensor found", j["output"]); self.assertIn("~~END~~", j["output"])
-        self.assertNotIn("late", j["output"])
-        self.assertEqual(j["stopped"], "~~END~~")
-        self.assertLess(took, 3)
-        req("POST", "/serial/write?board=fake", b"\x03")    # end the fake's SLEEP
-        time.sleep(0.3)
-
-    def test_run_reports_the_timeout(self):
-        j, took = self.run_code("OUT slow\nSLEEP 3\nOUT done", ms=1000)
-        self.assertIn("slow", j["output"]); self.assertNotIn("done", j["output"])
-        self.assertEqual(j["stopped"], "timeout")
-        req("POST", "/serial/write?board=fake", b"\x03")
-        time.sleep(0.3)
-
-    def test_repl_stops_at_end_mark(self):
-        out, took = self.repl("OUT ~~END~~\nSLEEP 2\nOUT never")
-        self.assertIn("~~END~~", out); self.assertNotIn("never", out)
-        self.assertLess(took, 1.5)
-        time.sleep(2.3)                                     # let the fake finish its script
-
-    def test_repl_end_mark_echo_does_not_count(self):
-        """The paste-mode echo of print("~~END~~") is not the sentinel: only a printed line is."""
-        out, took = self.repl('print("~~END~~")\nOUT first\nSLEEP 0.5\nOUT second')
-        self.assertIn("first", out); self.assertIn("second", out)
-
-    def test_repl_while_code_runs(self):
-        """Ctrl-C into a running code.py lands on "Press any key to enter the REPL"; the script
-        must still arrive in paste mode (the any-key byte used to eat Ctrl-E)."""
-        req("POST", "/serial/write?board=fake", b"\x04")     # reboot: code.py runs for ~2 s
-        time.sleep(0.3)
-        out, took = self.repl("OUT while\nOUT  indented")
-        self.assertIn("while", out); self.assertIn("indented", out)
-        self.assertLess(took, 4)
-
-    def test_repl_from_press_any_key(self):
-        """code.py finished on its own: the board sits at the any-key question."""
-        req("POST", "/serial/write?board=fake", b"\x04")
-        time.sleep(2.6)                                     # let the fake's code.py end
-        status, j = req("GET", "/serial/tail?board=fake&from=-1&ms=0")
-        out, _ = self.repl("OUT afterwards")
-        self.assertIn("afterwards", out)
-
-    def test_read_longpoll_returns_when_the_board_prints(self):
-        req("GET", "/serial/read?board=fake&ms=0")           # drain what is pending
+    def test_a_read_returns_when_the_board_prints(self):
+        at = self.end()
         t = time.time()
         threading.Timer(0.5, BOARD.say, ["ping\r\n"]).start()
-        status, text = req("GET", "/serial/read?board=fake&ms=5000")
-        self.assertEqual(status, 200); self.assertIn("ping", text)
+        status, r = req("GET", API + "/console?since=%d&timeout_ms=5000" % at)
+        self.assertEqual(status, 200); self.assertIn("ping", r["data"])
         self.assertLess(time.time() - t, 2.5)
 
-    def test_tail_does_not_consume(self):
-        status, j = req("GET", "/serial/tail?board=fake&from=-1&ms=100")
-        cursor = j["next"]
-        BOARD.say("tailed\r\n")
-        status, a = req("GET", "/serial/tail?board=fake&from=%d&ms=2000" % cursor)
-        status, b = req("GET", "/serial/tail?board=fake&from=%d&ms=100" % cursor)
-        self.assertIn("tailed", a["text"]); self.assertEqual(a["text"], b["text"])
-        self.assertFalse(a.get("gap"))
-        req("GET", "/serial/read?board=fake&ms=0")
+    def test_wait_is_for_a_text(self):
+        at = self.end()
+        BOARD.say("first\r\n")
+        threading.Timer(0.5, BOARD.say, ["second third\r\n"]).start()
+        r = req("GET", API + "/console?since=%d&wait=second&timeout_ms=5000" % at)[1]
+        self.assertTrue(r["matched"]); self.assertIn("first", r["data"])
+        rest = req("GET", API + "/console?since=%d&timeout_ms=500" % r["next"])[1]
+        self.assertTrue(rest["data"].startswith(" third"), rest)
+        r = req("GET", API + "/console?since=%d&wait=never&timeout_ms=200" % at)[1]
+        self.assertFalse(r["matched"])
 
-    def test_write_reports_sent(self):
-        status, j = req("POST", "/serial/write?board=fake", b"\x03")
-        self.assertEqual((status, j["sent"]), (200, True))
-        time.sleep(0.3); req("GET", "/serial/read?board=fake&ms=0")
+    def test_reading_takes_nothing_away(self):
+        at = self.end()
+        BOARD.say("tailed\r\n")
+        a = req("GET", API + "/console?since=%d&wait=tailed&timeout_ms=2000" % at)[1]
+        b = req("GET", API + "/console?since=%d" % at)[1]
+        self.assertIn("tailed", a["data"]); self.assertEqual(a["data"], b["data"])
+        self.assertFalse(a["lost"])
+
+    def test_an_offset_of_another_run_of_the_agent_starts_over(self):
+        BOARD.say("x\r\n")
+        r = req("GET", API + "/console?since=999999999&boot=other")[1]
+        self.assertEqual(r["start"], 0)
+        self.assertEqual(req("GET", API + "/console?since=999999999&boot=" + r["boot"])[1]["start"], 0)
+
+    def test_a_character_is_never_cut_in_half(self):
+        at = self.end()
+        os.write(BOARD.master, b"\xc5"); time.sleep(0.3)
+        self.assertEqual(req("GET", API + "/console?since=%d" % at)[1]["data"], "")
+        os.write(BOARD.master, b"\xbe\r\n")
+        r = req("GET", API + "/console?since=%d&wait=%%C5%%BE&timeout_ms=2000" % at)[1]
+        self.assertTrue(r["matched"]); self.assertEqual(r["data"][0], "\u017e")
+
+    def test_typing_reaches_the_board(self):
+        at = self.end()
+        status, j = req("POST", API + "/console", b"\x03")
+        self.assertEqual((status, j["written"]), (200, 1))
+        self.assertTrue(req("GET", API + "/console?since=%d&wait=%%3E%%3E%%3E&timeout_ms=2000" % at)[1]["matched"])
+
+    def test_the_title_is_the_status(self):
+        def status(title):
+            BOARD.say("\x1b]0;%s\x1b\\" % title); time.sleep(0.3)
+            return req("GET", API + "/info")[1]["status"]
+        try:
+            self.assertEqual(status("\U0001f40d192.168.1.5 code.py 11.0.0"), "code.py")
+            self.assertEqual(req("GET", API + "/info")[1]["version"], "11.0.0")
+            BOARD.say("\r\nsoft reboot\r\n"); time.sleep(0.3)
+            self.assertEqual(req("GET", API + "/info")[1]["status"], "code.py", "a program may print those words")
+            self.assertEqual(status("\U0001f40d192.168.1.5 | 3@code.py ValueError | 10.0.0"), "3@code.py ValueError")
+            BOARD.say("\r\nsoft reboot\r\n"); time.sleep(0.3)
+            self.assertEqual(req("GET", API + "/info")[1]["status"], "starting")
+            self.assertEqual(status("\U0001f40dREPL 10.0.0"), "REPL")
+        finally:
+            self.assertIsNone(status(""), "a cleared title: not known")
+
+    def test_a_write_with_reload_starts_the_program(self):
+        status, j = req("PUT", API + "/file?path=code.py&reload=1", b"OUT hello\nSLEEP 0.2\nOUT bye", timeout=60)
+        self.assertEqual(status, 200, j); self.assertTrue(j["matches_sent"])
+        r = req("GET", API + "/console?since=%d&wait=Code%%20done&timeout_ms=8000" % j["next"])[1]
+        self.assertTrue(r["matched"], r)
+        self.assertEqual(r["data"].count("soft reboot"), 1); self.assertIn("hello", r["data"])
+        req("DELETE", API + "/file?path=code.py")
 
 
 class Registry(unittest.TestCase):
@@ -326,35 +341,46 @@ class Registry(unittest.TestCase):
         it used to close the console and stop openocd for a no-op edit."""
         status, before = req("GET", "/boards")
         fake = next(b for b in before if b["id"] == "fake")
-        req("POST", "/serial/write?board=fake", b"\x03")
+        req("POST", API + "/console", b"\x03")
         time.sleep(0.3)
-        status, tail = req("GET", "/serial/tail?board=fake&from=-1&ms=0")
+        status, tail = req("GET", API + "/console?since=0")
         status, j = req("POST", "/boards", json.dumps({"id": "fake"}).encode())
         self.assertEqual(status, 200)
         self.assertEqual({k: j[k] for k in fake if k in j}, {k: fake[k] for k in fake if k in j})
-        status, again = req("GET", "/serial/tail?board=fake&from=%d&ms=0" % tail["next"])
-        self.assertGreaterEqual(again["next"], tail["next"], "a rebuilt board restarts its "
-                                "console log at 0 - the cursor must not go backwards")
+        status, again = req("GET", API + "/console?since=0")
+        self.assertGreaterEqual(again["end"], tail["end"], "a rebuilt board restarts its "
+                                "console at 0 - the offsets must not go backwards")
 
     def test_note_is_left_read_replaced_and_removed(self):
         """A board's note says who is working on it. It is free text with an age: leaving one
         returns the note it replaced, it shows in /boards, and it refuses nothing."""
-        self.assertEqual(req("GET", "/note?board=fake")[1]["note"], None)
-        status, j = req("POST", "/note?board=fake", "  heap bench,\n fw 565195458b ".encode())
+        self.assertEqual(req("GET", API + "/note")[1]["note"], None)
+        status, j = req("POST", API + "/note", "  heap bench,\n fw 565195458b ".encode())
         self.assertEqual((status, j["note"], j["replaced"]), (200, "heap bench, fw 565195458b", None))
-        status, j = req("GET", "/note?board=fake")
+        status, j = req("GET", API + "/note")
         self.assertEqual(j["note"], "heap bench, fw 565195458b")
         self.assertLess(j["note_age_s"], 5)
         fake = next(b for b in req("GET", "/boards")[1] if b["id"] == "fake")
         self.assertEqual(fake["note"], "heap bench, fw 565195458b")
-        status, j = req("POST", "/note?board=fake", b"x" * 500)
+        status, j = req("POST", API + "/note", b"x" * 500)
         self.assertEqual((len(j["note"]), j["replaced"]), (200, "heap bench, fw 565195458b"))
         self.assertEqual(req("POST", "/boards", json.dumps({"id": "fake"}).encode())[1]["note"], "x" * 200,
                          "an edit that changes nothing keeps the note")
-        self.assertEqual(req("GET", "/free?board=fake")[0], 200, "a note refuses nothing")
-        status, j = req("DELETE", "/note?board=fake")
+        self.assertEqual(req("GET", API + "/files")[0], 200, "a note refuses nothing")
+        status, j = req("DELETE", API + "/note")
         self.assertEqual((status, j["note"], j["replaced"]), (200, None, "x" * 200))
-        self.assertEqual(req("GET", "/note?board=nosuch")[0], 404)
+        self.assertEqual(req("GET", "/boards/nosuch/api/note")[0], 404)
+
+    def test_two_boards_need_a_name(self):
+        req("POST", "/boards", b'{"id":"b2","path":"/nonexistent/b2"}')
+        try:
+            status, j = req("GET", "/api/info")
+            self.assertEqual(status, 404); self.assertIn("b2, fake", j["error"])
+            self.assertEqual(req("GET", API + "/info")[1]["id"], "fake")
+            self.assertEqual(req("GET", "/boards/b2/api/files")[0], 503)      # its drive is not there
+            self.assertIn("files", req("GET", "/boards/b2/api/info")[1]["can"], "can is what is set up")
+        finally:
+            req("DELETE", "/boards?id=b2")
 
     def test_index_as_digit_string(self):
         status, j = req("POST", "/boards", b'{"id":"fake","index":"3"}')
@@ -372,8 +398,8 @@ class Registry(unittest.TestCase):
                     break
             status, b = req("GET", "/boards")
             self.assertIsNone(b[0]["drive"]); self.assertTrue(b[0]["drive_problem"])
-            self.assertEqual(req("PUT", "/file?board=fake&name=x.txt", b"hi")[0], 503)
-            self.assertEqual(req("GET", "/free?board=fake")[0], 503)
+            self.assertEqual(req("PUT", API + "/file?path=x.txt", b"hi")[0], 503)
+            self.assertEqual(req("GET", API + "/files")[0], 503)
         finally:
             with open(boot, "w") as f:
                 f.write(BOOT_OUT % UID)
@@ -381,7 +407,7 @@ class Registry(unittest.TestCase):
             time.sleep(0.2)
             if req("GET", "/boards")[1][0]["drive"]:
                 break
-        self.assertEqual(req("GET", "/free?board=fake")[0], 200)
+        self.assertEqual(req("GET", API + "/files")[0], 200)
 
     def test_parse_add(self):
         import devagent
@@ -461,97 +487,68 @@ class Capture(unittest.TestCase):
         r = subprocess.run(["pgrep", "-P", str(AGENT.pid), "ffmpeg"], capture_output=True, text=True)
         return r.stdout.split()
 
-    def test_snapshot_from_the_synthetic_source(self):
-        status, data = req("GET", "/snapshot?board=fake&device=test", raw=True, timeout=60)
-        self.assertEqual(status, 200); self.assertEqual(data[:3], b"\xff\xd8\xff")
-        time.sleep(1.0)
-        self.assertFalse(self.ffmpeg_children(), "ffmpeg still running after the snapshot")
-        status, again = req("GET", "/snapshot?board=fake&device=test", raw=True, timeout=60)
+    def test_display_is_the_labs_kind_of_png(self):
+        """cpapi reads it with no library: 8-bit RGB, unfiltered."""
+        import cpapi
+        status, data = req("GET", API + "/display?device=test", raw=True, timeout=60)
         self.assertEqual(status, 200)
+        p = cpapi.Picture.from_png(data)
+        self.assertEqual((p.width, p.height), (640, 480)); self.assertGreater(len(p.count_colors()), 4)
+        time.sleep(1.0)
+        self.assertFalse(self.ffmpeg_children(), "ffmpeg still running after the picture")
+        self.assertEqual(req("GET", API + "/display?device=test", raw=True, timeout=60)[0], 200)
+        self.assertEqual(req("GET", API + "/display?device=test&name=OLED")[0], 404)
 
     def test_bad_device_is_502(self):
-        status, j = req("GET", "/snapshot?board=fake&device=/dev/video99", timeout=60)
+        status, j = req("GET", API + "/display?device=/dev/video99", timeout=60)
         self.assertEqual(status, 502); self.assertIn("error", j)
 
 
 class Client(unittest.TestCase):
     def setUp(self):
-        import devagent_client
-        self.dc = devagent_client
-        self.dev = devagent_client.Dev("127.0.0.1", PORT, token=TOKEN)
-
-    def test_query_quoting(self):
-        self.assertEqual(self.dc._qs(a="x y&z", b=True, c=None, d=0), "?a=x%20y%26z&b=1&d=0")
+        import cpapi, devagent_client
+        self.cpapi = cpapi
+        self.agent = devagent_client.Agent("127.0.0.1", PORT, TOKEN)
+        self.board = self.agent.board()
 
     def test_round_trip(self):
-        local = os.path.join(WORK, "up.py")
-        with open(local, "w") as f:
-            f.write("OUT from file\n")
-        self.dev.put(local, "up.py")
-        self.assertEqual(self.dev.get("up.py"), b"OUT from file\n")
-        self.assertIn("up.py", [r["name"] for r in self.dev.list()])
-        self.assertIn("hi", self.dev.repl("OUT hi"))
-        self.dev.rm("up.py")
+        self.board.write_file("a b&c.py", "OUT from file\n")
+        self.assertEqual(self.board.read_file("a b&c.py"), b"OUT from file\n")
+        self.assertIn("a b&c.py", [r["path"] for r in self.board.list_files()])
+        self.board.delete_file("a b&c.py")
+        self.assertEqual(self.board.info()["id"], "fake")
+        self.assertIn("i2c", [s["id"] for s in self.agent.snippets()])
+
+    def test_put_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "lib"))
+            for n in ("code.txt", "lib/x.py"):
+                open(os.path.join(d, n), "w").close()
+            self.assertEqual(sorted(self.board.put_tree(d, "up")), ["up/code.txt", "up/lib/x.py"])
+        self.assertEqual([r["path"] for r in self.board.list_files("up", recursive=True)],
+                         ["up/code.txt", "up/lib", "up/lib/x.py"])
+        self.board.delete_file("up", recursive=True)
 
     def test_errors_are_exceptions_with_status(self):
-        with self.assertRaises(self.dc.DevError) as cm:
-            self.dev.get("nope.py")
+        with self.assertRaises(self.cpapi.ApiError) as cm:
+            self.board.read_file("nope.py")
         self.assertEqual(cm.exception.status, 404)
-        with self.assertRaises(self.dc.DevUnreachable):
-            self.dc.Dev("127.0.0.1", free_port(), timeout=3).list()
+        import devagent_client
+        with self.assertRaises(OSError):
+            devagent_client.Agent("127.0.0.1", free_port()).boards()
 
     def test_cli(self):
         cli = [sys.executable, os.path.join(REPO, "devagent_client.py"), "--port", str(PORT), "--token", TOKEN]
-        r = subprocess.run(cli + ["list"], capture_output=True, text=True, timeout=30)
+        def run(*args):
+            return subprocess.run(cli + list(args), capture_output=True, text=True, timeout=30)
+        r = run("list")
         self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("boot_out.txt", r.stdout)
-        r = subprocess.run(cli + ["get", "nope.py"], capture_output=True, text=True, timeout=30)
+        r = run("get", "nope.py")
         self.assertEqual(r.returncode, 1); self.assertIn("404", r.stderr)
-        r = subprocess.run(cli + ["--port", str(free_port()), "health"], capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 2); self.assertIn("unreachable", r.stderr)
-
-
-class RecipesRunner(unittest.TestCase):
-    """tools/circuitpython_runner.py stands in for the LLM-Recipes runner: pytest's
-    test_hw_circuitpython.py must find the PASS:/FAIL: lines and the ~~END~~ sentinel in its
-    stdout, and nothing of the boot chatter before "code.py output:"."""
-    def runner(self, script, duration=20, **env):
-        local = os.path.join(WORK, "hw_test.py")
-        with open(local, "w") as f:
-            f.write(script)
-        cmd = [sys.executable, os.path.join(REPO, "tools", "circuitpython_runner.py"), local,
-               "--port", "/dev/ttyACM0", "--path", "/media/x/CIRCUITPY/", "--duration", str(duration)]
-        full = dict(os.environ, DEVAGENT_URL="http://127.0.0.1:%d" % PORT, DEVAGENT_TOKEN=TOKEN)
-        full.update(env)
-        t0 = time.time()
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 40, env=full)
-        req("DELETE", "/file?board=fake&name=code.py")
-        return r, time.time() - t0
-
-    def test_pass_lines_and_sentinel_come_through(self):
-        r, took = self.runner("OUT PASS: sensor found\nOUT Upper 10.0 -> 11.25: OK\nOUT ~~END~~\n"
-                              "SLEEP 4\nOUT late")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        lines = [l.strip() for l in r.stdout.splitlines()]
-        self.assertIn("PASS: sensor found", lines); self.assertIn("Upper 10.0 -> 11.25: OK", lines)
-        self.assertIn("~~END~~", lines); self.assertNotIn("late", r.stdout)
-        self.assertNotIn("soft reboot", r.stdout); self.assertNotIn("code.py output:", r.stdout)
-        self.assertLess(took, 4)
-        req("POST", "/serial/write?board=fake", b"\x03")    # end the fake's SLEEP
-        time.sleep(0.3)
-
-    def test_a_hang_is_reported_not_hidden(self):
-        r, _ = self.runner("OUT FAIL: never ends\nSLEEP 5\nOUT late", duration=1)
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("FAIL: never ends", r.stdout); self.assertNotIn("~~END~~", r.stdout)
-        self.assertIn("no ~~END~~", r.stderr)
-        req("POST", "/serial/write?board=fake", b"\x03")
-        time.sleep(0.3)
-
-    def test_agent_errors_exit_nonzero(self):
-        r, _ = self.runner("OUT x", DEVAGENT_TOKEN="wrong")
-        self.assertNotEqual(r.returncode, 0); self.assertIn("HTTP 401", r.stderr)
-        r, _ = self.runner("OUT x", DEVAGENT_URL="http://127.0.0.1:%d" % free_port())
-        self.assertNotEqual(r.returncode, 0); self.assertIn("unreachable", r.stderr)
+        r = run("--port", str(free_port()), "health")
+        self.assertEqual(r.returncode, 69); self.assertIn("unreachable", r.stderr)
+        self.assertEqual(run("frobnicate").returncode, 64)
+        self.assertEqual(run("get").returncode, 64)
 
 
 if __name__ == "__main__":

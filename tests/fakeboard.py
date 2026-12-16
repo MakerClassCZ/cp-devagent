@@ -9,14 +9,14 @@ The fake REPL (what the pty answers to):
                     KeyboardInterrupt traceback and "Press any key to enter the REPL", after which
                     the next byte only enters the REPL (it is not typed), as on a real board
   Ctrl-E            paste mode: "=== " prompt, everything echoed until Ctrl-D, then the pasted
-                    text is "run": a line  print("--devagent--")  prints the marker,
-                    "SLEEP x" pauses x seconds, "OUT text" prints text - anything else is ignored
+                    text is "run": "SLEEP x" pauses x seconds, "OUT text" prints text - anything
+                    else is ignored
   Ctrl-D            soft reboot: "soft reboot", "code.py output:", then code.py from the drive
                     (OUT/SLEEP lines, as in paste mode; a file without any = "code.py line 1/2"
                     a second apart), then "Code done running." and the any-key question
   anything else     echoed
-So a script sent by /repl, or written as code.py by /run, is the sequence of OUT and SLEEP lines
-that describes the output the board should produce, and its timing."""
+So a code.py written to it is the sequence of OUT and SLEEP lines that describes the output the
+board should produce, and its timing. It runs no Python: labboard.py is for that."""
 import json, os, pty, threading, time, tempfile
 
 UID = "DEADBEEF01"
@@ -44,9 +44,7 @@ class FakeBoard:
         """Run a script in the fake's language. False if Ctrl-C ended it early (code.py only)."""
         for line in text.splitlines():
             line = line.strip()
-            if line.startswith('print("--devagent--")'):
-                self.say("--devagent--\r\n")
-            elif line.startswith("SLEEP "):
+            if line.startswith("SLEEP "):
                 until = time.time() + float(line[6:])
                 while time.time() < until:
                     time.sleep(0.05)
@@ -58,7 +56,7 @@ class FakeBoard:
 
     def _run_script(self, text):
         self._play(text)
-        self.say(">>> ")
+        self.say("\r\n>>> ")
 
     def _reboot(self):
         self.running = True

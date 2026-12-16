@@ -7,7 +7,11 @@ One Python file on the machine the boards are plugged into. It serves each board
 **serial console**, **debug probe** and — through a capture card — its **screen** over plain
 HTTP, so `curl` works, any language can drive it, and a script, a CI job or an AI agent can put
 a file on the board, run it, read what it printed and *look at what it drew*. A web panel
-(`ui.html`, no CDNs) and a Python client/CLI come with it.
+(`ui.html`, no CDNs), a Python client/CLI, an MCP server and an agent skill come with it.
+
+A board's API is the control API of [CP Desktop Lab](https://github.com/MakerClassCZ/cp-desktop-lab),
+which runs CircuitPython on a computer: a script, a test or an AI agent written for the lab's
+virtual board drives a real one behind devagent, and the other way round.
 
     host with the boards                       anywhere on the network
     ┌────────────────────────────────┐         ┌─────────────────────────────┐
@@ -17,8 +21,8 @@ a file on the board, run it, read what it printed and *look at what it drew*. A 
     │          + HDMI capture        │         └─────────────────────────────┘
     └────────────────────────────────┘
 
-**One agent, every board on the host.** Each board is a tab in the panel and a `?board=<id>`
-on the API. Boards are kept in `devagent.json` next to the script, so a restart brings them
+**One agent, every board on the host.** Each board is a tab in the panel and an address,
+`/boards/<id>`, on the API. Boards are kept in `devagent.json` next to the script, so a restart brings them
 back — and a board that comes back on another COM port or drive letter is found again by its
 USB serial number, without an edit.
 
@@ -42,10 +46,11 @@ Then, from anywhere:
 
     python devagent_client.py --host 192.168.1.50 --token SECRET list
     python devagent_client.py --host 192.168.1.50 --token SECRET run game.py --ms 10000
-    curl -H 'X-Token: SECRET' 'http://192.168.1.50:8100/snapshot?board=jam' -o screen.jpg
+    curl -H 'Authorization: Bearer SECRET' http://192.168.1.50:8100/boards/jam/api/display -o screen.png
 
 No hardware at hand? `python tests/fakeboard.py` prints a port and a drive to `--add`: a pty
-that answers like the REPL and a directory that looks like CIRCUITPY.
+that answers like the REPL and a directory that looks like CIRCUITPY. `python tests/labboard.py`
+does the same with CP Desktop Lab, whose REPL is CircuitPython's own.
 
 ### Requirements
 
@@ -73,9 +78,11 @@ browser.
   indentation survives. It understands the escape subset CircuitPython emits — colours, `\r`
   overwrite, erase-to-end-of-line, the OSC title. The board you are looking at is long-polled,
   so an echo arrives in ~25 ms and an idle console makes no requests; the other tabs get an
-  occasional non-blocking read, so their output is there when you switch back. If the agent
+  occasional non-blocking read, so their output is there when you switch back. Reading takes
+  nothing away: two panels and a script all see the whole console. If the agent
   goes away the console says so once and picks up where it left off when it is back.
-* **Board** — cached identity (CP version, board id, free RAM), one-click **scripts** (I²C
+* **Board** — its identity, read without touching the running program; *Ask the board* adds free
+  RAM, temperature, pins and display from the REPL. One-click **scripts** (I²C
   scan, pins, frozen modules, memory, storage — drop your own `.py` in `snippets/` and it
   appears next to them), soft/hard reset (hard goes over SWD when a probe is running), enter the
   bootloader through the REPL and drop a `.uf2` on it, start/stop OpenOCD, run a probe command,
@@ -90,76 +97,121 @@ browser.
 
 ## The client
 
-`devagent_client.py` is the CLI, an interactive shell, a live console and an importable class,
-all on the same dispatcher.
+`devagent_client.py` is the CLI, an interactive shell, a live console and an importable module.
+It needs `cpapi.py` beside it, the lab's client.
 
     devagent_client.py --host H [--port 8100] [--board ID] [--token T] COMMAND ...
 
-    health · version · ports · boards · board [KEY=VALUE ...] · forget [ID] · info [refresh] · reset [soft|hard]
+    health · version · ports · boards · board [KEY=VALUE ...] · forget [ID] · info · reset [soft|hard]
     note · note "what I am doing" · note clear        (a courtesy note on the board, shown with its age)
     list [--dir D] [--recursive] · get FILE · put FILE [REMOTE] [--force] · puttree DIR [REMOTE]
     rm FILE · mkdir DIR · rmdir DIR [--recursive] · free
-    run FILE [--as code.py] [--ms 8000]      upload + soft reboot + capture until the program ends
-    repl "CODE" [--ms 6000]                  paste into the REPL, nothing written to the board
+    run FILE [--as code.py] [--ms 8000]      upload, start it once, print its console until it ends
+    repl "CODE" [--ms 6000]                  run in the REPL, nothing written to the board
     read [--ms N] · tail [--from N] · write TEXT · reboot
-    snippets · snippet ID · snapshot [FILE] [--width W]
+    snippets · snippet ID · snapshot [FILE.png]
     bootloader [enter [repl|touch|auto]] · uf2 FILE · ocd start [CFG]|status|stop · ocd cmd "halt" · flash FILE.elf
     shell                                    the same commands at a prompt (Tab completion, history)
     console                                  a raw terminal on the board's REPL; Ctrl-] leaves
+    skill install [DIR...]                   the agent skill, for Claude Code and Codex
 
 `--board` is optional while one board is configured. `DEVAGENT_TOKEN` stands in for `--token`.
-Errors are errors: a failed command prints `error: <what> (HTTP <status>)` and exits 1; an agent
-that cannot be reached exits 2 with a hint about where it should be running.
+
+| exit status | |
+|---|---|
+| 0 | done |
+| 1 | the agent refused (`error: <what> (HTTP <status>)`), or `run`: the program still ran when the time was up |
+| 2 | `run`: the board is in safe mode |
+| 3 | `run`: the program ended in an exception |
+| 64 | wrong arguments |
+| 69 | no agent answers there |
 
 ```python
-from devagent_client import Dev, DevError
-d = Dev("192.168.1.50", 8100, board="jam", token="SECRET")
-d.put("game.py")
-print(d.repl("import game; game.main()", ms=6000))
-d.snapshot("screen.jpg")               # what the board is drawing right now
+from devagent_client import Agent
+b = Agent("192.168.1.50", 8100, token="SECRET").board("jam")
+b.write_file("game.py", open("game.py", "rb").read())
+print(b.exec("import game; game.main()", interrupt=True, timeout=60))
+open("screen.png", "wb").write(b.display())     # what the board is drawing right now
+out, why = b.run_file("print('hello')")          # as code.py, until it ends
 try:
-    d.get("missing.py")
-except DevError as e:
-    print(e.status, e)                 # 404 no such file: missing.py (HTTP 404)
+    b.read_file("missing.py")
+except cpapi.ApiError as e:
+    print(e.status, e.message)                   # 404 no such file: missing.py
 ```
 
-`console` is what `screen`/`tio` are on a local serial port, through the agent: keystrokes go to
-`/serial/write`, output comes from `/serial/tail` (which consumes nothing, so the panel keeps
-showing the same stream). It is a terminal, not a recorder — to capture a run use `run`/`repl`,
-or `tail` from a script.
+A board is the lab's `cpapi.Board` (`help(cpapi.Board)`), times in seconds, with `note`, `reset`,
+`uf2`, `ocd`, `ocd_cmd`, `flash` and the bootloader added. Without this module,
+`cpapi.Board.attach("http://192.168.1.50:8100/boards/jam/", "SECRET")` is enough, and
+`cpapi.py run http://192.168.1.50:8100/boards/jam/ game.py` runs a script once (the token in
+`CIRCUITPY_API_TOKEN`).
+
+`console` is what `screen`/`tio` are on a local serial port, through the agent. It is a terminal,
+not a recorder — to capture a run use `run`/`repl`, or `tail` from a script.
+
+## For AI agents
+
+`cp_mcp.py` is the lab's MCP server (stdio, nothing to install). Started with `--attach` it has one
+board and the tools for it: `write_file`, `console`, `exec`, `display` and the rest.
+
+```json
+{"mcpServers": {"jam": {"command": "python3",
+  "args": ["path/to/devagent/cp_mcp.py", "--attach", "http://192.168.1.50:8100/boards/jam/"],
+  "env": {"CIRCUITPY_API_TOKEN": "SECRET"}}}}
+```
+
+Whoever starts the server names the board; the agent cannot go elsewhere. Flashing is not among the
+tools: an agent with a shell has `devagent_client.py` for it, and `skill install` teaches it how.
 
 ## The HTTP API
 
-Every board-scoped endpoint takes `?board=<id>` (optional with one board configured). With a
-token set, every request except `/`, `/version` carries it as `X-Token: T` or `?token=T`.
-Replies are JSON unless noted; `ms` values are milliseconds, capped at 60000.
+Everything about a board is under its address, `/boards/<id>/api/...`; with one board configured
+`/api/...` is enough. With a token set, every request except `/` and `/version` carries
+`Authorization: Bearer T`; only a `GET` of `display`, `video` and `file` takes it as `?token=T`, for
+an `<img>` and a download link. Replies are JSON unless noted, times are milliseconds.
+
+These are the lab's ([its description](https://github.com/MakerClassCZ/cp-desktop-lab/blob/desktop/ports/desktop/docs/automation.md#controlling-the-program---api)
+holds here too):
+
+| | |
+|---|---|
+| `GET /api/info` | `version`, `machine`, `board`, `uid`, `drive`, `drive_free`, `drive_total`, `port`, `status` and `can`, the parts this board has. Nothing on the board is interrupted. `status` is what the terminal title says (`code.py`, `REPL`, `Done` ...), `starting` during a reload, null when not known: until the board writes its next title after the agent started, or after a program cleared it |
+| `GET /api/console?since=N&wait=TEXT&timeout_ms=MS` | what the board printed from offset N, waiting for TEXT (`matched`) or for anything; read on from `next`. Nothing is consumed. `boot` names the agent's run the offsets count in: give it back as `&boot=`. `quiet` lists the stretches an `exec` typed |
+| `POST /api/console` | raw bytes to the board |
+| `POST /api/exec` | `{"code", "timeout_ms": 10000, "interrupt": false}` → `{ok, output, value, error}`, run in the REPL with its variables; 409 while a program runs, unless `interrupt` |
+| `POST /api/interrupt` · `POST /api/reload` | Ctrl-C · `code.py` from the start |
+| `GET /api/files?path=&recursive=1` | `[{path, dir, size}]`, the paths from the drive's root |
+| `GET /api/file?path=` · `PUT` · `DELETE` | read (bytes) · write, verified: the reply has `matches_sent` and the `sha256` of what is on disk · delete (a folder that is not empty: `&recursive=1`) |
+| `PUT /api/file?path=code.py&reload=1` | stop the program, write, start it once; `next` is where its output begins |
+| `POST /api/dir?path=` | make a folder and those above it |
+| `GET /api/display` | the board's capture device, one PNG (`device=test` is a colour-bar generator) |
+
+What only a real board has:
+
+| | |
+|---|---|
+| `POST /api/reset` | a real reset: over the probe when one is up, else from the REPL |
+| `GET /api/video?w=&fps=` | the capture as live MJPEG |
+| `GET /api/note` · `POST` · `DELETE` | a board's note: free text saying who is working on it, with its age (`note`, `note_age_s`). POST takes the text as the body and returns the note it replaced. A courtesy, not a lock; lost when the agent restarts |
+| `GET /api/bootloader` · `POST /api/bootloader/enter?method=repl\|touch\|auto&timeout_ms=` | is a UF2 volume mounted · enter it (REPL, or the 1200-baud touch) |
+| `POST /api/uf2?enter=&wait=&enter_timeout_ms=&wait_timeout_ms=` | body is a `.uf2`; copied to the bootloader volume |
+| `GET /api/ocd` · `POST /api/ocd/start?cfg=` `/stop` `/cmd` · `POST /api/ocd/flash?verify=&reset=&offset=` | OpenOCD per board on its own ports; body of `/flash` is the image |
+
+And the agent's own:
 
 | | |
 |---|---|
 | `GET /health` `/version` | agent version, uptime, pyserial/cpfs present, every board's status |
 | `GET /discover` | what the host can see: serial ports (with USB serial number), drives (with the `boot_out.txt` board name / UID), OpenOCD configs, capture devices |
 | `GET /boards` · `POST /boards` · `DELETE /boards?id=` | list · add-or-edit (JSON body: `id` + only the fields to change; `null` clears one) · forget |
-| `GET /note` · `POST /note` · `DELETE /note` | a board's note: free text saying who is working on it, with its age (`note`, `note_age_s`). POST takes the text as the body and returns the note it replaced. A courtesy, not a lock; kept in memory only |
-| `GET /list?dir=&recursive=` | `[{name, dir, size}]` |
-| `GET /file?name=` · `PUT /file?name=[&force=1]` · `DELETE /file?name=` | read (bytes) · write, verified — the reply carries `matches_sent` and the `sha256` of what is on disk · delete |
-| `POST /mkdir?name=` · `DELETE /dir?name=[&recursive=1]` · `GET /free` | directories, free space |
-| `GET /serial/read?ms=` | console output (text). **Consumes**: one reader at a time. Returns as soon as the board says anything, or empty after `ms` (`ms=0` = non-blocking) |
-| `GET /serial/tail?from=&ms=` | console output by cursor, **consumes nothing**: `{next, text, gap}`; `from=-1` starts at the current end |
-| `POST /serial/write` · `POST /serial/reboot` | raw bytes to the board · Ctrl-D |
-| `POST /repl?ms=` | body is code, pasted into the REPL; `{output}` |
-| `POST /run?name=&ms=` | to the REPL prompt, upload, Ctrl-D, capture until the program ends or prints `~~END~~` (`ms` at most); `{output, stopped, matches_sent, ...}` — `stopped` is `~~END~~`, `Code done running.` or `timeout` |
-| `GET /info[?refresh=1]` | board identity, probed once over the REPL and cached |
-| `GET /snippets` · `POST /snippet?id=&ms=` | canned REPL scripts and their output |
-| `POST /reset?mode=soft\|hard` | soft reboot, or a real reset (over the probe when one is up) |
-| `GET /snapshot?w=` · `GET /video?w=&fps=` | one JPEG · live MJPEG, from the board's capture device (`device=test` is a colour-bar generator) |
-| `GET /bootloader/status` · `POST /bootloader/enter?method=repl\|touch\|auto` | is a UF2 volume mounted · enter it (REPL, or the 1200-baud touch) |
-| `POST /uf2?enter=&wait=` | body is a `.uf2`; copied to the bootloader volume |
-| `GET /ocd/status` · `POST /ocd/start?cfg=` `/ocd/stop` `/ocd/cmd` · `POST /ocd/flash?verify=&reset=&offset=` | OpenOCD per board on its own ports; body of `/flash` is the image |
+| `GET /snippets` | the canned REPL scripts, with their code for `exec` |
 | `POST /shutdown` | clean exit (also what `--replace` asks a previous instance for) |
 
+The addresses of version 11 and before are gone; each answers 404 with what replaced it.
+
 **Status codes mean what they say.** `400` a bad parameter (the message names it), `401` no or
-wrong token, `403` a Host or Origin that is not this agent, `404` no such board / file / path,
-`409` refused on purpose (the bootloader-loop guard, a non-empty directory), `503` the board is
+wrong token, `403` a Host or Origin that is not this agent, `404` no such board / file / path, or a
+part of the lab's API a board does not have, `409` refused on purpose (a program is running, the
+bootloader-loop guard, a non-empty directory), `503` the board is
 not available for that (drive unplugged, port busy, no console, OpenOCD not running — the
 message says which), `502` a flash or capture that ran and failed, with ffmpeg's/OpenOCD's own
 words. A board operation that reports an error never comes back as `200`.
@@ -183,7 +235,8 @@ instead of landing on the wrong board. The header pill says why a port is silent
 (not on the host) or `busy` (another program — Mu, Thonny, a terminal — holds it).
 
 **Boards without a drive** — `fs=repl` (or `auto`, which prefers a mounted drive) serves the
-same file API over the REPL with `cpfs.py`; only `/free` stays drive-only.
+same file API over the REPL with `cpfs.py`. A running program is in the way there: file requests
+answer 409 until it ends, or stop it with `&interrupt=1` (`--interrupt`). Free space is not known.
 
 **Two ways to flash.** With a probe, `flash firmware.elf` programs over the probe — no bootloader, no
 volume juggling, and it works on a board wedged in a hard fault. Without one, `bootloader enter`
@@ -224,7 +277,7 @@ CMSIS-DAP probes just the same.
 
 **Flashing** goes through Espressif's `program_esp` for the ESP configs. CircuitPython's
 `firmware.bin` is a whole-flash image and belongs at 0, which is the default;
-`circuitpython-firmware.bin` is the application alone — `POST /ocd/flash?offset=0x10000`.
+`circuitpython-firmware.bin` is the application alone — `POST .../api/ocd/flash?offset=0x10000`.
 
 ## Security
 
@@ -232,7 +285,7 @@ The agent writes files and flashes firmware, so it treats the network as hostile
 
 * It listens on `127.0.0.1` by default. `--bind 0.0.0.0` without `--token` is refused; `--open`
   is the explicit override for a trusted network.
-* The token is compared in constant time and accepted as `X-Token` or `?token=`; the panel
+* The token is compared in constant time and taken from the `Authorization` header; the panel
   stores it in the browser only. Rotate it with `--token NEW` (`--token ''` forgets it).
 * A browser tab on some other site cannot use your agent: requests must carry a Host that is
   this machine (IP, `localhost`, its hostname or `--allow-host NAME`) and an Origin that is the
@@ -253,11 +306,12 @@ rather than on the open internet.
 * **Console empty, REPL commands time out** — the board is running `code.py` and not at a
   prompt: Ctrl-C in the console, or `reset`. A board that prints nothing at all after Ctrl-C may
   be in the bootloader (`bootloader` says).
-* **A big `repl` paste comes back with a `SyntaxError`** — the friendly REPL on an RP2040 drops
-  characters somewhere past ~2 kB of paste. The paste goes out in 256-byte slices, which helps
-  but is not a cure; for anything that size use `run` (a file) instead.
-* **`/info` or a script answers 503 "no reply"** — same cause; the agent never returns an empty
-  string that looks like "the board printed nothing".
+* **A big `repl` takes seconds** — a board with a display draws every character that goes into its
+  REPL (about a millisecond each on an RP2040). For anything that size use `run` (a file).
+* **`program running` (409)** — `exec` and `repl` run in the REPL, and something else does now: pass
+  `interrupt`, which stops it.
+* **`status` is null** — the agent has not seen a terminal title since it started; a reload or any key
+  in the console brings one.
 * **Nothing appears in the panel from another machine** — `403` in the browser console means
   the Host or Origin check: reach the agent by IP or hostname, or add `--allow-host`.
 * **`pip install pyserial` says it is installed but the agent says it is missing** — a different
@@ -276,7 +330,18 @@ rather than on the open internet.
     python tests/test_agent.py                      # ~30 s: the agent end to end on a fake board
 
 Needs no hardware: `tests/fakeboard.py` is a pty that answers like the REPL plus a temp drive.
-The suite starts the agent in a temp directory, so your `devagent.json` is untouched. The
+The suite starts the agent in a temp directory, so your `devagent.json` is untouched.
+
+    CP_DESKTOP_LAB=/path/to/cp-desktop-lab python tests/test_repl.py      # ~40 s, Linux
+
+has [CP Desktop Lab](https://github.com/MakerClassCZ/cp-desktop-lab/releases) as the board, so code
+really runs: `exec`, `run`, the command line, the recipes runner, and `tests/test_contract.py`, the
+lab's own test of the API both answer. That one takes a real board too (it replaces its `code.py`):
+
+    CIRCUITPY_API_TOKEN=SECRET python tests/test_contract.py http://127.0.0.1:8100/boards/jam/
+
+`cpapi.py`, `cp_mcp.py` and `tests/test_contract.py` are copies from the lab's repository;
+`python tools/sync_lab.py check LAB` compares them. The
 capture tests run when `ffmpeg` is installed. `tests/test_panel.mjs` drives the panel in a
 headless browser (Playwright) against a running agent — see its header.
 
@@ -334,14 +399,17 @@ live where the agent runs. One `run` waits at most 300 s (`--duration 300`).
   rebuild it — console closed and reopened, OpenOCD stopped — for a no-op.
 * **A UF2 copy "fails" on success.** The board reboots the instant the last block lands, so the
   volume disappears mid-write; a vanished volume after a full write is the normal ending.
-* **One stream, two readers.** The panel polls the console while a script runs over the same
-  port, and a read that empties the buffer means whoever asked first wins. Scripted runs read
-  through a *tap* (their own copy) and pause the console feed.
+* **One stream, many readers.** The panel polls the console while a script runs over the same port.
+  A read that empties a buffer gives the output to whoever asks first, so there is none: the console
+  is kept with offsets, and each reader has its own.
+* **The same code typed again costs its length again.** A display draws the REPL's echo, so on a
+  PicoPad a 1 KB helper around each `exec` took 2.7 s. It is pasted once for each VM, and found
+  missing by the prompt that comes back instead of its first mark.
+* **A Ctrl-D is not a running program.** A board with Wi-Fi says "Done", thinks for four seconds and
+  then reboots. Until the next title the status is `starting`, and what is asked meanwhile waits.
 * **A console read must return when data arrives, not when its window expires.** Waiting out the
   window put a quarter second between a keypress and its echo; returning on the first byte plus
   15 ms to gather the burst puts it at ~25 ms.
-* **The console buffer has exactly one consumer.** Two panels, or a panel and a CLI `read`, on
-  the same board split the output. `tail` is the non-consuming way to watch.
 * **Keystrokes must go out on one chain.** Sending each key as its own request lets them race:
   `print(6*7)` arrived as `print(6)*7`. The panel queues and batches.
 * **Snippet bodies are raw strings.** A `"\n"` inside one is CircuitPython source, not a
@@ -349,7 +417,7 @@ live where the agent runs. One `run` waits at most 300 s (`--duration 300`).
 * **ffmpeg 7 changed `-list_devices` output**, so a parser written for ffmpeg 6 reports "no
   capture devices" next to a working card. Both formats are parsed, and an empty list always
   comes with a reason.
-* **In the bootloader the CIRCUITPY drive is gone**, so `/bootloader/status` is answered before
+* **In the bootloader the CIRCUITPY drive is gone**, so `/api/bootloader` is answered before
   the drive check — otherwise the one endpoint you need during recovery would 503.
 * **Serial ports are opened exclusively.** Two agents (or an agent and Thonny) on one port
   silently split the bytes; an exclusive open makes the second one fail with a name instead.

@@ -19,13 +19,35 @@ or from --agent / --board / --token. Needs nothing but Python."""
 import argparse
 import json
 import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-RUN_MS_MAX = 300000                # the agent's cap on one scripted run
 OUTPUT_MARK = "code.py output:"    # CircuitPython prints it right before the program's first line
+END = re.compile(r"^[ \t]*~~END~~[ \t]*$", re.M)
+ESCAPES = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def request(args, method, path, data=None, timeout=60):
+    """One request to the board's API (/boards/ID/api, or /api when the agent has one board)."""
+    base = args.agent.rstrip("/") + ("/boards/" + urllib.parse.quote(args.board) if args.board else "")
+    req = urllib.request.Request(base + "/api" + path, data=data, method=method,
+                                 headers={"Authorization": "Bearer " + args.token} if args.token else {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        try:
+            body = json.loads(body).get("error", body)
+        except ValueError:
+            pass
+        sys.exit("devagent: %s (HTTP %d)" % (body, e.code))
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit("devagent unreachable at %s: %s" % (args.agent, e))
 
 
 def main():
@@ -43,33 +65,26 @@ def main():
 
     with open(args.filename, "rb") as f:
         code = f.read()
-    ms = min(int(args.duration * 1000), RUN_MS_MAX)
-    params = {"name": "code.py", "ms": ms}
-    if args.board:
-        params["board"] = args.board
-    url = args.agent.rstrip("/") + "/run?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, data=code, method="POST",
-                                 headers={"X-Token": args.token} if args.token else {})
-    try:
-        with urllib.request.urlopen(req, timeout=ms / 1000 + 30) as r:
-            reply = json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")
-        try:
-            body = json.loads(body).get("error", body)
-        except ValueError:
-            pass
-        sys.exit("devagent: %s (HTTP %d)" % (body, e.code))
-    except (urllib.error.URLError, OSError) as e:
-        sys.exit("devagent unreachable at %s: %s" % (args.agent, e))
-
-    output = reply.get("output", "")
-    at = output.find(OUTPUT_MARK)
-    if at >= 0:                    # as the original: the program's own words only
-        output = output[at + len(OUTPUT_MARK):].lstrip("\r\n")
-    sys.stdout.write(output)
-    sys.stdout.flush()
-    if reply.get("stopped") == "timeout":
+    # Written with the board stopped, then started once; what it prints begins at `next`.
+    at = request(args, "PUT", "/file?path=code.py&reload=1", code)["next"]
+    text, shown, ended, deadline = "", 0, False, time.time() + args.duration
+    while not ended and time.time() < deadline:
+        r = request(args, "GET", "/console?since=%d&timeout_ms=1000" % at)
+        at = r["next"]
+        text += r["data"]
+        output = ESCAPES.sub("", text).replace("\r", "")
+        start = output.find(OUTPUT_MARK)
+        if start < 0:
+            continue
+        output = output[start + len(OUTPUT_MARK):].lstrip("\n")    # the program's own words only
+        ended = "Code done running." in output or END.search(output[:output.rfind("\n") + 1]) is not None
+        whole = output.rfind("\n") + 1                              # whole lines, as they come
+        if END.search(output[:whole]):
+            whole = END.search(output).end() + 1
+        sys.stdout.write(output[shown:whole])
+        sys.stdout.flush()
+        shown = max(shown, whole)
+    if not ended:
         print("devagent: no ~~END~~ and the program still ran after %.0f s" % args.duration,
               file=sys.stderr)
 
