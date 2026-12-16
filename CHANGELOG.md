@@ -29,6 +29,12 @@ send instead.
   was up, 2 safe mode, 3 an exception.
 * **`cp_mcp.py --attach URL`**, the lab's MCP server on one board, and an agent skill
   (`devagent_client.py skill install`).
+* **ESP boards on their own USB (C3, C6 ...).** Closing the port reset the chip, so each file request on a
+  board with no drive did, and the next write failed. The port now stays open for files and is closed
+  without a reset. `/discover` lists the built-in JTAGs also on Windows. A console that is dead because
+  a debugger holds the chip says so.
+* **A new `--token` no longer loses the boards.** `devagent.json` was written with the token before the
+  boards were read from it, so the next start had none.
 * **A port is checked before it is opened.** After a restart of the computer the saved COM number may be
   another board's; the agent opened it and sent it what was meant for the first. Now it follows the UID,
   also to a port or drive letter that another board on the list used to have.

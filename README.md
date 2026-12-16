@@ -275,6 +275,17 @@ with two attached OpenOCD takes whichever it saw first. `/discover` lists the se
 (the panel offers them next to the config), and `ocd_serial` pins a board to one — it works for
 CMSIS-DAP probes just the same.
 
+**GDB.** `ocd status` shows the board's `gdb` port, open on the agent's computer only. With the
+`firmware.elf` of the build the board runs:
+
+    riscv32-esp-elf-gdb firmware.elf -ex "target remote localhost:3333"
+    (gdb) hbreak common_hal_digitalio_digitalinout_set_value
+    (gdb) continue
+
+A normal CircuitPython build gives function names; one made with `make DEBUG=1` also lines, arguments
+and variables. Before leaving GDB say `delete` and `monitor resume`: it leaves the chip stopped, and
+a GDB that was killed its breakpoints too (`ocd cmd "rbp all"`, `ocd cmd resume`).
+
 **Flashing** goes through Espressif's `program_esp` for the ESP configs. CircuitPython's
 `firmware.bin` is a whole-flash image and belongs at 0, which is the default;
 `circuitpython-firmware.bin` is the application alone — `POST .../api/ocd/flash?offset=0x10000`.

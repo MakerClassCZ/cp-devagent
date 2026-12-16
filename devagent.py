@@ -233,7 +233,9 @@ class Stream:
             self.status, self.version = fields[-2], fields[-1]
         elif title:                          # single spaces (adafruit/circuitpython#11717)
             head, _, self.version = title.rpartition(" ")
-            self.status = re.sub(r"^([0-9.:]+ )?(BLE:\S+ )?", "", head) or None
+            # before it an IP, "Wi-Fi: off" (in the firmware's language), "BLE:name": read from the end
+            m = re.search(r"(\d+@\S+ \S+|\S+)$", head)
+            self.status = m.group(1) if m else None
         else:
             self.status = None               # supervisor.status_bar.console = False clears it
         if self.status != "REPL":
@@ -390,24 +392,12 @@ def openocd_builds():
 def esp_jtag_serials():
     """Serial numbers of the ESP built-in JTAG devices on this host, so a board can be given
     the right one: they are all 303a:1001, and with two attached OpenOCD takes whichever it
-    sees first. Skipped while a board holds a probe - listing opens every device, and a live
-    debug session should not be disturbed by someone refreshing the panel."""
-    binary = openocd_bin("esp")
-    if shutil.which(binary) is None:
-        return []
-    with BOARDS_LOCK:
-        boards = list(BOARDS.values())
-    for b in boards:
-        if b.ocd_running():
-            return []
-    try:
-        r = subprocess.run([binary, "-f", "interface/esp_usb_jtag.cfg",
-                            "-c", "espusbjtag list_devs", "-c", "shutdown"],
-                           capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    return re.findall(r"esp_usb_jtag: serial \((.*)\)",
-                      (r.stdout + r.stderr).decode("utf-8", "replace"))
+    sees first. The JTAG and the console are one USB device, so the port list has them (OpenOCD's
+    own list_devs came back empty on Windows, with the chip there)."""
+    return sorted({p.serial_number for p in comports()
+                   if (p.vid, p.pid) == (0x303A, 0x1001) and p.serial_number})
+
+
 def autorun_guard(name, body):
     """Refuse the boot loop: an auto-run file that asks for the bootloader re-enters it on
     every boot, and only a flash-erase UF2 gets you out. Returns why, or None if safe."""
@@ -899,6 +889,13 @@ class Board:
         with self.ser_lock:
             if self.ser is not None:
                 try:
+                    # RTS first: a close that drops DTR while RTS is up resets an ESP chip on its
+                    # own USB (and through the usual auto-reset circuit)
+                    self.ser.rts = False
+                    self.ser.dtr = False
+                except Exception:
+                    pass
+                try:
                     self.ser.close()
                 except Exception:
                     pass
@@ -951,6 +948,8 @@ class Board:
                 if os.name == "nt":       # POSIX flush() is tcdrain(): it waits for the board to
                     s.flush()             # take the bytes - forever when it is halted under
                 return True               # OpenOCD, with every console request behind the lock
+            except serial.SerialTimeoutException:
+                return False              # the board takes nothing just now; the port is fine
             except Exception:
                 self.close_serial()       # not just dropped: an open handle keeps the port refused
                 return False
@@ -965,7 +964,10 @@ class Board:
                 # A board just back on USB takes nothing for a few seconds. One key can go again;
                 # of more, some may have arrived.
                 if len(data) > 1 or time.time() > until:
-                    raise ConsoleError("console write to %s failed (port gone?)" % self.port)
+                    raise ConsoleError(self.ocd_halted() or
+                                       "console write to %s failed (port gone, or the board hangs)" % self.port)
+                if self.ocd_halted():
+                    raise ConsoleError(self.ocd_halted())
                 time.sleep(0.5)
             if at + slice_size < len(data):
                 time.sleep(0.005)
@@ -1344,6 +1346,16 @@ class Board:
         for line in iter(proc.stdout.readline, b""):
             tail.append(line.decode("utf-8", "replace").rstrip())
 
+    def ocd_halted(self):
+        """Why the console is dead while a debugger holds the chip, or None. GDB that detaches or
+        is killed leaves it stopped."""
+        try:
+            if self.ocd_running() and re.search(r"\bhalted\b", self.ocd_tcl("targets", timeout=3)):
+                return "the debugger holds the chip: let it run with `resume` (ocd cmd)"
+        except Exception:
+            pass
+        return None
+
     def ocd_log(self):
         return "\n".join(getattr(self, "ocd_tail", ()))
 
@@ -1525,7 +1537,8 @@ class Board:
 
 
 class ReplFs:
-    """cpfs over a board's console port, borrowed for one operation and handed back."""
+    """cpfs over a board's console port, which stays open: an ESP chip on its own USB may reset
+    when it is opened again."""
 
     def __init__(self, board):
         self.board = board
@@ -1536,9 +1549,11 @@ class ReplFs:
                                "(MakerClassCZ/circuitpython-filesystem)")
         self.board.ser_lock.acquire()
         try:
-            self.board.close_serial()
             self.repl = cpfs.SerialREPL(self.board.port, self.board.baud)
-            self.repl.connect()
+            self.repl.serial = self.board.open_serial()
+            if self.repl.serial is None:
+                raise ConsoleError(self.board.ser_error or "cannot open %s" % self.board.port)
+            self.repl._enter_raw_repl()
             return cpfs.CircuitPythonFS(self.repl)
         except BaseException:                         # a lock left held here froze every later
             self.board.ser_lock.release()             # console read and write
@@ -1546,7 +1561,7 @@ class ReplFs:
 
     def __exit__(self, *exc):
         try:
-            self.repl.disconnect()
+            self.repl._exit_raw_repl()
         except Exception:
             pass
         finally:
@@ -1808,8 +1823,6 @@ def load_config():
     TOKEN = ARGS.token if ARGS.token is not None else cfg.get("token")
     TOKEN = TOKEN or None
     TOKEN_FROM = "--token / DEVAGENT_TOKEN" if ARGS.token else "devagent.json"
-    if ARGS.token is not None and TOKEN != (cfg.get("token") or None):
-        save_config()                            # a new or cleared token replaces the remembered one
     for i, b in enumerate(cfg.get("boards", [])):
         b.setdefault("index", i)
         try:
@@ -1817,7 +1830,9 @@ def load_config():
             BOARDS[b["id"]].start_reader()
         except Exception as e:
             print("skipping board %r: %r" % (b.get("id"), e))
-    return cfg
+    if ARGS.token is not None and TOKEN != (cfg.get("token") or None):
+        save_config()                            # a new or cleared token replaces the remembered one;
+    return cfg                                   # only now: the file is written with its boards
 
 
 def save_config():

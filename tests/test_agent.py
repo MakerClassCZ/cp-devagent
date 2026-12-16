@@ -307,6 +307,8 @@ class Console(unittest.TestCase):
             BOARD.say("\r\nsoft reboot\r\n"); time.sleep(0.3)
             self.assertEqual(req("GET", API + "/info")[1]["status"], "starting")
             self.assertEqual(status("\U0001f40dREPL 10.0.0"), "REPL")
+            self.assertEqual(status("\U0001f40dWi-Fi: off BLE:Off code.py 10.0.0"), "code.py")
+            self.assertEqual(status("\U0001f40dWi-Fi: No IP BLE:Off 7@code.py OSError 10.0.0"), "7@code.py OSError")
         finally:
             self.assertIsNone(status(""), "a cleared title: not known")
 
@@ -370,6 +372,29 @@ class Registry(unittest.TestCase):
         status, j = req("DELETE", API + "/note")
         self.assertEqual((status, j["note"], j["replaced"]), (200, None, "x" * 200))
         self.assertEqual(req("GET", "/boards/nosuch/api/note")[0], 404)
+
+    def test_a_new_token_keeps_the_boards(self):
+        """The file used to be written with the new token before its boards were read: gone at the
+        next start."""
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("devagent.py", "ui.html"):
+                shutil.copy(os.path.join(REPO, name), d)
+            config = os.path.join(d, "devagent.json")
+            with open(config, "w") as f:
+                json.dump({"token": "old", "boards": [{"id": "kept", "path": "/nonexistent"}]}, f)
+            port = free_port()
+            p = subprocess.Popen([sys.executable, os.path.join(d, "devagent.py"), "--port", str(port), "--token", "new"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=d)
+            try:
+                for _ in range(50):
+                    time.sleep(0.2)
+                    with open(config) as f:
+                        c = json.load(f)
+                    if c["token"] == "new":
+                        break
+            finally:
+                p.terminate(); p.wait(timeout=10)
+            self.assertEqual((c["token"], [b["id"] for b in c["boards"]]), ("new", ["kept"]))
 
     def test_two_boards_need_a_name(self):
         req("POST", "/boards", b'{"id":"b2","path":"/nonexistent/b2"}')
@@ -504,6 +529,17 @@ class Probe(unittest.TestCase):
         self.assertEqual(devagent.Board(id="x", ocd="esp32s3").ocd_select(), [])
         with self.assertRaises(ValueError):
             devagent.Board(id="x", ocd_serial="two words")
+
+    def test_the_built_in_jtags_come_from_the_port_list(self):
+        import devagent
+        from types import SimpleNamespace as Port
+        saved, devagent.comports = devagent.comports, lambda: [
+            Port(vid=0x303A, pid=0x1001, serial_number="60:55:F9:57:FE:A8"),
+            Port(vid=0x239A, pid=0x811E, serial_number="F412FA596AD4"), Port(vid=None, pid=None, serial_number=None)]
+        try:
+            self.assertEqual(devagent.esp_jtag_serials(), ["60:55:F9:57:FE:A8"])
+        finally:
+            devagent.comports = saved
 
     def test_the_registry_takes_an_esp_config(self):
         body = b'{"id":"espx","path":"/nonexistent/espx","ocd":"esp32c6","ocd_serial":"30:30:F9:01"}'
